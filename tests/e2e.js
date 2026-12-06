@@ -102,6 +102,22 @@ function trackConnections() {
   Object.assign(window.WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
 }
 
+/** 아이폰 저전력 모드 흉내: 사용자가 탭하기 전에는 영상 재생(소리 없는 영상도)이 막힌다 */
+function lowPowerMode() {
+  // 검사 도구의 evaluate 도 '사용자 동작'으로 쳐지므로 navigator.userActivation 대신 실제 탭(신뢰된 click)만 센다
+  let tapAt = 0;
+  window.addEventListener('click', (e) => { if (e.isTrusted) tapAt = Date.now(); }, true);
+  const play = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function playInLowPowerMode() {
+    if (Date.now() - tapAt > 1000) return Promise.reject(new DOMException('저전력 모드(검사)', 'NotAllowedError'));
+    return play.call(this);
+  };
+  // autoplay 속성으로 저절로 재생되는 것도 막는다
+  new MutationObserver(() => {
+    for (const v of document.querySelectorAll('video[autoplay]')) v.removeAttribute('autoplay');
+  }).observe(document, { childList: true, subtree: true });
+}
+
 /** 홈 화면으로 감: 탭이 숨고, 그 사이 OS 가 연결(WebRTC · 중계 소켓)을 끊어 버린 상황 */
 const goBackground = (page) => page.evaluate(() => {
   Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
@@ -110,6 +126,15 @@ const goBackground = (page) => page.evaluate(() => {
   for (const pc of window.__pcs) pc.close();
   for (const ws of window.__ws) ws.close();
 });
+
+/** 아이폰 Safari 가 뒤에 둔 페이지를 메모리에서 내렸다가 돌아올 때 다시 불러옴 — '떠남' 글도 못 보내고 사라졌다가 새로 열린다 */
+const discardAndReload = async (page) => {
+  await page.evaluate(() => {
+    WebSocket.prototype.send = () => {};
+    BroadcastChannel.prototype.postMessage = () => {};
+  });
+  await page.reload();
+};
 
 /** 다시 돌아옴 */
 const comeBack = (page) => page.evaluate(() => {
@@ -171,7 +196,7 @@ async function main() {
       });
     };
     /** 새 기기(브라우저 창). 정적 모드면 공개 중계 대신 검사용 중계를 쓰게 한다 */
-    const device = async (opts, name, { screen = false } = {}) => {
+    const device = async (opts, name, { screen = false, lowPower = false } = {}) => {
       const ctx = await browser.newContext(opts);
       if (STATIC) {
         await ctx.addInitScript((b) => { window.SHAREVIEW_BROKERS = b; }, BROKERS);
@@ -180,6 +205,7 @@ async function main() {
       }
       await ctx.addInitScript(trackConnections);
       if (screen) await ctx.addInitScript(fakeScreen);
+      if (lowPower) await ctx.addInitScript(lowPowerMode);
       const page = await ctx.newPage();
       watch(page, name);
       return { ctx, page };
@@ -259,6 +285,30 @@ async function main() {
     await pc.waitForFunction(() => document.querySelector('#viewers .state').textContent === '연결됨');
     assert.equal(await pc.textContent('#viewer-count'), '1');
     step(`휴대폰이 백그라운드에 갔다 오며 연결이 끊겨도 저절로 다시 이어짐 (${((Date.now() - tb1) / 1000).toFixed(1)}초)`);
+
+    // 아이폰 Safari 는 뒤에 둔 페이지를 메모리에서 내렸다가 다시 불러온다 — 그래도 QR 없이 같은 자리로 돌아와야 한다
+    const tr1 = Date.now();
+    await discardAndReload(phone);
+    await phone.waitForFunction(videoReady, null, { timeout: 30000 });
+    assert.ok(await framesFlowing(phone), '다시 불러온 뒤 화면이 움직여야 함');
+    await pc.waitForFunction(() => document.querySelector('#viewers .state').textContent === '연결됨', null, { timeout: 20000 });
+    assert.equal(await pc.textContent('#viewer-count'), '1', '같은 자리로 돌아와야 함(보는 기기 수가 늘면 안 됨)');
+    step(`휴대폰 페이지를 브라우저가 다시 불러와도 QR 없이 같은 자리로 이어짐 (${((Date.now() - tr1) / 1000).toFixed(1)}초)`);
+
+    // 아이폰 저전력 모드: 소리 없는 영상도 자동 재생이 막힌다 — '탭해서 화면 보기'로 연다
+    const { ctx: iphoneCtx, page: iphone } = await device({ ...devices['iPhone 13'] }, '아이폰', { lowPower: true });
+    await iphone.goto(joinUrl);
+    await iphone.waitForSelector('#tap-play:not([hidden])', { timeout: 20000 });
+    assert.equal(await iphone.evaluate(() => document.querySelector('#remote').paused), true, '탭하기 전에는 멈춰 있어야 함');
+    await shot(iphone, '08-iphone-tap-play');
+    await iphone.click('#tap-play');
+    await iphone.waitForFunction(videoReady, null, { timeout: 10000 });
+    await iphone.waitForSelector('#tap-play', { state: 'hidden', timeout: 5000 }); // 재생되면 안내가 사라진다
+    assert.ok(await framesFlowing(iphone), '탭한 뒤 화면이 움직여야 함');
+    await iphone.goto('about:blank');
+    await iphoneCtx.close();
+    await pc.waitForFunction(() => document.querySelector('#viewer-count').textContent === '1', null, { timeout: 30000 });
+    step('아이폰 저전력 모드: 자동 재생이 막히면 "탭해서 화면 보기"로 재생');
 
     // 두 번째 기기: 받은 링크를 붙여 넣어 접속
     const { ctx: tabCtx, page: tab0 } = await device({ ...devices['iPad Mini'] }, '태블릿');
@@ -375,6 +425,15 @@ async function main() {
     assert.ok(await framesFlowing(phone), '다시 이어진 뒤 모니터 화면이 움직여야 함');
     await pc.waitForFunction((t) => document.querySelector('#send-title').textContent === t, sendTitle);
     step(`모니터가 백그라운드에 갔다 와도 보내던 PC와 저절로 다시 이어짐 (${((Date.now() - tb2) / 1000).toFixed(1)}초)`);
+
+    // 모니터(아이폰 Safari)의 페이지가 메모리에서 내려졌다가 다시 불러와짐 — 같은 QR 방을 다시 열고 PC가 곧바로 다시 잇는다
+    const tr2 = Date.now();
+    await discardAndReload(phone);
+    await phone.waitForFunction(videoReady, null, { timeout: 30000 });
+    assert.ok(await framesFlowing(phone), '다시 불러온 모니터 화면이 움직여야 함');
+    assert.equal((await phone.getAttribute('#recv-qr', 'aria-label')).replace('QR 코드: ', ''), url2, '다시 연 모니터도 같은 QR이어야 함');
+    await pc.waitForFunction((t) => document.querySelector('#send-title').textContent === t, sendTitle, { timeout: 20000 });
+    step(`모니터 페이지를 브라우저가 다시 불러와도 같은 QR로 열리고 PC가 저절로 다시 이음 (${((Date.now() - tr2) / 1000).toFixed(1)}초)`);
 
     // 보내는 PC 쪽 연결이 끊김(Wi-Fi 끊김 등) — PC 화면에 '다시 연결하는 중'이 보였다가 저절로 이어진다
     const tb3 = Date.now();
