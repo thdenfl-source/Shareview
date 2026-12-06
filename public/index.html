@@ -139,6 +139,7 @@
               </select>
             </label>
           </div>
+          <p id="send-tip" class="note"></p>
           <h3>받는 기기 <span id="viewer-count" class="count">0</span></h3>
           <ul id="viewers" class="viewers">
             <li class="empty">아직 연결된 기기가 없어요</li>
@@ -150,11 +151,18 @@
     <!-- ───────────── 모니터(받는 중) ───────────── -->
     <section id="view-recv" class="view stage-view" hidden>
       <div id="stage" class="stage">
-        <video id="remote" autoplay muted playsinline></video>
+        <video id="remote" autoplay muted playsinline autopictureinpicture></video>
 
         <div id="paused" class="paused" role="status" hidden>
           <strong>⏸ 화면 공유가 멈췄어요</strong>
           <span>보내는 기기에서 다시 시작하면 자동으로 이어집니다</span>
+        </div>
+
+        <div id="reconnecting" class="paused reconnecting" role="status" hidden>
+          <div class="spinner small" aria-hidden="true"></div>
+          <strong>연결이 잠시 끊겼어요</strong>
+          <span>다시 연결하는 중… QR을 다시 찍지 않아도 저절로 이어집니다</span>
+          <button id="btn-reconnect-qr" class="btn small" type="button" hidden>다른 기기용 QR 다시 띄우기</button>
         </div>
 
         <div id="wait-host" class="wait" hidden>
@@ -180,6 +188,7 @@
             <span id="hud-route" class="route-badge" data-kind="">확인 중</span>
             <span class="spacer"></span>
             <button id="btn-sound" class="hud-btn" type="button" hidden title="소리 켜기">🔇</button>
+            <button id="btn-pip" class="hud-btn" type="button" title="작은 창으로 보기 (다른 앱을 쓰면서 보기)" hidden>⧉</button>
             <button id="btn-fit" class="hud-btn" type="button" title="화면 맞춤 바꾸기">⤢</button>
             <button id="btn-info" class="hud-btn" type="button" title="연결 정보">ⓘ</button>
             <button id="btn-full" class="hud-btn" type="button" title="전체 화면">⛶</button>
@@ -196,7 +205,7 @@
         <div class="big-icon" aria-hidden="true">🖥️</div>
         <h2 id="pick-title">모니터가 기다리고 있어요</h2>
         <p class="muted">보낼 화면(전체 화면·창·탭)을 고르면 바로 연결됩니다.<br>
-          확장 모니터로 쓰려면 <b>가상 모니터</b>를 골라 주세요. (사용 설명서 참고)</p>
+          바탕화면까지 보내려면 <b>전체 화면</b>을, 확장 모니터로 쓰려면 <b>가상 모니터</b>를 골라 주세요.</p>
         <button id="btn-pick" class="btn primary large" type="button">공유할 화면 선택</button>
         <button class="btn ghost js-cancel" type="button">취소</button>
       </div>

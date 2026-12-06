@@ -56,13 +56,17 @@ QR로 기기끼리 화면을 공유하고 휴대폰·태블릿을 보조 모니�
   - 공개 중계로 보내는 글은 **반드시 AES-GCM으로 암호화**합니다(열쇠는 QR 링크의 `#` 뒤에만 있습니다).
   - 평문(`plain`)은 오프라인 모드, 즉 `/api/config`가 `local: true`일 때만 씁니다.
   - 열쇠는 어떤 서버로도 보내거나 로그에 남기지 않습니다. (방 이름은 중계 토픽 `shareview/v1/<방>`으로 쓰입니다.)
+- 주기적으로 도는 일(연결 감시, 중계 ping)은 `setInterval` 대신 `ShareviewRelay.onTick`(Worker `ticker.js`의 1초 박자)을 씁니다. 숨은 탭(최소화·바탕화면)에서도 늦어지지 않게 하려는 것입니다.
+- 연결이 끊기면 **세션을 끝내지 말고 다시 잇습니다.**
+  - 손님이 `rehello`를 보내면, 보내는 쪽이 `connectToReceiver`로 연결을 새로 만듭니다(새 `lid`).
+  - 포기하는 시간은 `TIMING`에 모아 두었습니다. 검사에서는 `window.SHAREVIEW_TIMING`으로 줄입니다.
 - `public/`는 빌드 도구 없는 바닐라 JS입니다. 서버의 CSP가 `'self'`(+ 같은 주소의 `ws://`)만 허용하므로 **인라인 `<script>`·`<style>`·`style=""` 속성은 쓰지 않습니다.** JS에서 `element.style`을 바꾸는 것은 괜찮습니다.
 - 주소는 상대 경로로 씁니다(`api/config`, `vendor/…`). Pages에서는 앱이 `/Shareview/public/` 아래에 있습니다.
 - `public/vendor/`의 서드파티 파일(qrcode-generator MIT, jsQR Apache-2.0)은 수정하지 않습니다.
 - 사용자에게 보이는 문구는 **한국어**로 씁니다. 기기 이름 뒤에 조사가 바로 붙지 않게 씁니다.
   - 예: `'Android 폰' 모니터가` (O), `Android 폰가` (X)
 - 사용자 입력이나 다른 기기에서 온 문자열은 `textContent`로만 넣고, `innerHTML`은 쓰지 않습니다.
-- 동작이 바뀌면 `tests/e2e.js`에 확인 단계를 함께 추가합니다.
+- 동작이 바뀌면 `tests/e2e.js`에 확인 단계를 함께 추가합니다. 백그라운드·끊김은 `goBackground`/`comeBack`(숨김 + 연결 강제 종료)으로 흉내 냅니다.
 
 ## 소통 방식
 
