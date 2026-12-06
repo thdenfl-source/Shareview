@@ -148,6 +148,7 @@ WebRTC는 연결할 때 **가장 가까운 길**을 자동으로 고릅니다. �
 ```
 Shareview/
 ├─ server.js              시그널링 + 정적 파일 서버 (의존성 없음)
+├─ CLAUDE.md              Claude 작업 규칙 (PR → 테스트 → 머지 → 알림)
 ├─ start-windows.bat      Windows 실행
 ├─ start-local-windows.bat Windows 실행 (완전 로컬 모드: 외부 통신 없음)
 ├─ start-mac.command      Mac 실행
