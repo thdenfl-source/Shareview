@@ -26,6 +26,8 @@
   const CAN_SCAN = !!(window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
   const IS_MOBILE = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
     (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+  const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+    (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
   const DEVICE_LABEL = deviceLabel();
 
   if (window.qrcode) window.qrcode.stringToBytes = window.qrcode.stringToBytesFuncs['UTF-8'];
@@ -49,6 +51,8 @@
     deadLids: new Set(), // 받는 쪽: 이미 버린 연결 번호(늦게 온 옛 신호를 무시)
     sendTitle: '',
     ticking: false,
+    seatAt: 0, // 자리를 마지막으로 기억해 둔 때
+    wakePending: false,
   };
 
   /** 연결이 끊겼을 때 기다리고 다시 잇는 시간 (검사에서는 SHAREVIEW_TIMING 으로 줄인다) */
@@ -60,6 +64,7 @@
     giveUpGuest: 120_000, // 손님: 호스트가 이만큼 돌아오지 않으면 그만둔다
     giveUpHost: 90_000, // 호스트: 돌아오지 않는 손님을 이만큼 뒤에 정리한다
     stale: 5000, // 이만큼 끊긴 손님 자리는 새로 온 기기에 내줄 수 있다
+    seatMaxAge: 180_000, // 페이지를 다시 불러왔을 때 이 안이면 같은 자리로 돌아간다
     ...(window.SHAREVIEW_TIMING || {}),
   };
 
@@ -243,6 +248,51 @@
     return { label: DEVICE_LABEL, brokers: S.config.brokers, plain: S.config.local };
   };
 
+  // ───── 자리 기억: 아이폰 Safari 가 뒤에 둔 페이지를 다시 불러와도 같은 자리로 돌아온다 ─────
+  // 이 탭 안(sessionStorage)에만 둔다 — 탭을 닫으면 지워지고, 어떤 서버로도 보내지 않는다.
+  const SEAT_KEY = 'shareview:seat';
+
+  /** 손님과 모니터(받는 호스트)만 기억한다. 화면을 보내던 호스트는 다시 열면 화면을 새로 골라야 해서 처음부터 한다 */
+  function saveSeat() {
+    const s = S.session;
+    if (!s || (s.isHost && s.role !== 'recv')) return false;
+    const R = s.room;
+    try {
+      sessionStorage.setItem(SEAT_KEY, JSON.stringify({
+        room: R.room, key: R.key, id: R.id, hostRole: R.hostRole, isHost: s.isHost, at: Date.now(),
+      }));
+      S.seatAt = Date.now();
+      return true;
+    } catch {
+      return false; // 저장소를 못 쓰는 브라우저(사생활 보호 모드 등)
+    }
+  }
+
+  function clearSeat() {
+    S.seatAt = 0;
+    try { sessionStorage.removeItem(SEAT_KEY); } catch { /* 저장소를 못 쓰는 브라우저 */ }
+  }
+
+  /** 기억해 둔 자리를 한 번만 꺼낸다. 너무 오래됐거나 모양이 이상하면 버린다 */
+  function takeSeat() {
+    let v = null;
+    try { v = JSON.parse(sessionStorage.getItem(SEAT_KEY) || 'null'); } catch { v = null; }
+    clearSeat();
+    if (!v || typeof v !== 'object' || !(Date.now() - v.at < TIMING.seatMaxAge)) return null;
+    const info = window.ShareviewRelay.parseLink(`#r=${v.room}&k=${v.key}&h=${v.hostRole === 'send' ? 's' : 'r'}`);
+    if (!info || (v.isHost && info.hostRole !== 'recv')) return null;
+    return { info, id: String(v.id || ''), isHost: !!v.isHost };
+  }
+
+  /** 페이지를 열 때: 기억해 둔 자리가 있으면 QR 없이 그 자리로 돌아간다 */
+  function resumeSeat() {
+    const seat = takeSeat();
+    if (!seat || !S.config) return false;
+    if (seat.isHost) startMonitorHost({ room: seat.info.room, key: seat.info.key, id: seat.id });
+    else startJoin(seat.info, seat.id);
+    return true;
+  }
+
   function attachRoom(room) {
     room.onstate = () => renderRelayState();
     room.listen((msg) => {
@@ -259,11 +309,12 @@
     else setNet(st.relays ? 'ok' : 'warn', st.relays ? `중계 연결됨 ${st.relays}/${st.total}` : '중계 연결 중…');
   }
 
-  async function createSession(role) {
+  async function createSession(role, resume) {
     const room = await window.ShareviewRelay.create({
       role,
       ...relayOpts(),
       maxGuests: role === 'send' ? S.config.maxReceivers : 1,
+      resume,
     });
     S.session = { room, peerId: room.id, role, hostRole: role, isHost: true };
     // 자리가 찼을 때: 연결이 오래 끊긴 손님(또는 들어와서 연결을 시작도 못 한 손님) 자리는 새 기기에 내준다
@@ -273,14 +324,16 @@
       return !!link.badSince && Date.now() - link.badSince > TIMING.stale;
     };
     attachRoom(room);
+    saveSeat();
   }
 
-  async function joinSession(info) {
-    const room = await window.ShareviewRelay.join(info, relayOpts());
+  async function joinSession(info, id) {
+    const room = await window.ShareviewRelay.join(info, { ...relayOpts(), id });
     S.session = { room, peerId: room.id, role: room.role, hostRole: room.hostRole, isHost: false };
     S.guest = { badSince: 0, everConnected: false, lastTry: 0 };
     S.labels.set(room.hostId, room.hostLabel || '기기');
     attachRoom(room);
+    saveSeat();
     return { peers: [{ peerId: room.hostId, role: room.hostRole, isHost: true, label: room.hostLabel || '기기' }] };
   }
 
@@ -312,6 +365,10 @@
       case 'host-back': // 다시 잇기 요청에 호스트가 답했다
         if (s.role === 'send') await connectToReceiver(s.room.hostId);
         break;
+      case 'host-reopened': // 모니터 페이지가 다시 열렸다 — 방금 보낸 요청은 옛 페이지로 갔으니 기다리지 않고 곧바로 다시 잇는다
+        S.guest.lastTry = 0;
+        requestRejoin(true);
+        break;
       case 'room-full': // 끊겨 있던 사이 내 자리를 다른 기기가 이어받았다
         endSession(s.hostRole === 'recv' ? '그사이 다른 기기가 이 모니터에 연결했어요'
           : '볼 수 있는 기기 수가 가득 찼어요. 잠시 뒤 QR을 다시 찍어 주세요', 'error');
@@ -329,6 +386,7 @@
     if (!s) return;
     S.session = null;
     S.shareUrl = null;
+    clearSeat();
     s.room.leave();
     for (const link of S.links.values()) closeLink(link);
     S.links.clear();
@@ -345,8 +403,9 @@
     if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
     remote.srcObject = null;
     remote.muted = true;
+    setTapPlay(false);
     releaseWakeLock();
-    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    exitFullscreen();
     setNet('ok', readyText());
     renderViewers();
     showView('home');
@@ -528,8 +587,8 @@
     const video = $('#remote');
     const stream = e.streams[0] || new MediaStream([e.track]);
     if (video.srcObject !== stream) video.srcObject = stream;
-    video.play().catch(() => {});
     S.receivingFrom = link.id;
+    playRemote();
     $('#wait-host').hidden = true;
     $('#wait-guest').hidden = true;
     $('#btn-sound').hidden = stream.getAudioTracks().length === 0;
@@ -756,6 +815,7 @@
   /** 1초 박자(Worker — 숨은 탭에서도 늦어지지 않는다). 감시는 통계 조회가 늦어져도 매번 돈다 */
   async function onTick() {
     if (!S.session) return;
+    if (Date.now() - S.seatAt > 5000) saveSeat(); // 언제 사라졌는지 알 수 있게 자리 기억을 새로 한다
     checkHealth();
     renderReconnect();
     if (!S.session || S.ticking) return;
@@ -791,7 +851,7 @@
       requestRejoin(true);
     }
     // iPhone 등은 백그라운드에 다녀오면 영상을 멈춰 둔다 — 연결이 살아 있으면 바로 다시 재생
-    if (S.receivingFrom) $('#remote').play().catch(() => {});
+    if (S.receivingFrom) playRemote();
     requestWakeLock();
     onTick();
   }
@@ -943,13 +1003,13 @@
     requestWakeLock(); // 이 창이 보이는 동안 PC 화면이 꺼지지 않게
   }
 
-  async function joinAsSender(info, stream) {
+  async function joinAsSender(info, stream, id) {
     setStream(stream);
     $('#pick-title').textContent = '모니터에 연결하는 중…';
     $('#btn-pick').disabled = true;
     let r;
     try {
-      r = await joinSession(info);
+      r = await joinSession(info, id);
     } catch (e) {
       stopStream();
       toast(e.message, 'error');
@@ -986,10 +1046,13 @@
     $('#wait-guest-text').textContent = text || '화면을 기다리는 중…';
   }
 
-  async function startMonitorHost() {
+  /** resume: 페이지를 다시 불러온 모니터가 같은 방(같은 QR)으로 다시 열 때 */
+  async function startMonitorHost(resume) {
+    requestWakeLock(); // 버튼을 누른 순간에 먼저(아래에서 중계를 기다리는 사이 허락이 사라질 수 있다)
     try {
-      await createSession('recv');
+      await createSession('recv', resume);
     } catch (e) {
+      releaseWakeLock();
       toast(e.message, 'error');
       return;
     }
@@ -997,12 +1060,14 @@
     requestWakeLock();
   }
 
-  async function joinAsReceiver(info) {
-    showGuestWaiting('연결하는 중…');
+  async function joinAsReceiver(info, id) {
+    showGuestWaiting(id ? '다시 연결하는 중…' : '연결하는 중…');
+    requestWakeLock();
     let r;
     try {
-      r = await joinSession(info);
+      r = await joinSession(info, id);
     } catch (e) {
+      releaseWakeLock();
       toast(e.message, 'error');
       showView('home');
       return;
@@ -1048,32 +1113,89 @@
     }));
   }
 
+  /** 받은 화면 재생. 아이폰 저전력 모드 등에서 자동 재생이 막히면 '탭해서 보기'를 띄운다 */
+  function playRemote() {
+    const v = $('#remote');
+    if (!v.srcObject) return;
+    const p = v.play();
+    if (p && p.then) {
+      p.then(() => setTapPlay(false), (e) => {
+        if (e && e.name === 'NotAllowedError' && v.paused && v.srcObject) setTapPlay(true);
+      });
+    }
+  }
+
+  function setTapPlay(on) {
+    $('#tap-play').hidden = !on;
+  }
+
+  async function tapToPlay() {
+    const v = $('#remote');
+    requestWakeLock();
+    try {
+      await v.play(); // 사용자가 탭한 순간이라 저전력 모드에서도 재생이 허락된다
+      setTapPlay(false);
+    } catch {
+      toast('화면을 재생하지 못했어요. 저전력 모드를 끄거나 페이지를 새로 고쳐 주세요', 'error');
+    }
+  }
+
+  const fullscreenElement = () => document.fullscreenElement || document.webkitFullscreenElement || null;
+
+  function exitFullscreen() {
+    try {
+      if (fullscreenElement()) {
+        const r = document.exitFullscreen ? document.exitFullscreen() : document.webkitExitFullscreen();
+        if (r && r.catch) r.catch(() => {});
+      }
+      const v = $('#remote');
+      if (v.webkitDisplayingFullscreen && v.webkitExitFullscreen) v.webkitExitFullscreen();
+    } catch { /* 이미 나옴 */ }
+  }
+
+  /**
+   * 전체 화면. 아이폰 Safari 는 화면 요소 전체 화면을 지원하지 않고 동영상만 전체 화면이 된다
+   * — 그때는 아이폰 기본 동영상 화면으로 띄운다(나오면 다시 재생).
+   */
   async function toggleFullscreen() {
     const stage = $('#stage');
     const video = $('#remote');
-    try {
-      if (document.fullscreenElement) {
-        await document.exitFullscreen();
-      } else if (stage.requestFullscreen) {
-        await stage.requestFullscreen({ navigationUI: 'hide' });
+    if (fullscreenElement()) {
+      exitFullscreen();
+      return;
+    }
+    if (document.fullscreenEnabled || document.webkitFullscreenEnabled) {
+      try {
+        if (stage.requestFullscreen) await stage.requestFullscreen({ navigationUI: 'hide' });
+        else await stage.webkitRequestFullscreen();
         const w = video.videoWidth;
         const h = video.videoHeight;
         if (w && h && screen.orientation && screen.orientation.lock) {
           screen.orientation.lock(w >= h ? 'landscape' : 'portrait').catch(() => {});
         }
-      } else if (video.webkitEnterFullscreen) {
+        return;
+      } catch { /* 아래 동영상 전체 화면으로 */ }
+    }
+    try {
+      if (video.webkitEnterFullscreen) {
         video.webkitEnterFullscreen(); // iPhone Safari
+        return;
       }
-    } catch { /* 지원 안 함 */ }
+    } catch { /* 아직 영상이 준비되지 않음 */ }
+    toast('이 브라우저에서는 전체 화면을 쓸 수 없어요');
   }
 
+  /** 화면 꺼짐 방지. 보이는 동안만 가능하고, 브라우저에 따라 사용자가 탭한 순간에만 허락되기도 한다 */
   async function requestWakeLock() {
+    if (!('wakeLock' in navigator) || S.wakeLock || S.wakePending || document.visibilityState !== 'visible') return;
+    S.wakePending = true;
     try {
-      if ('wakeLock' in navigator && !S.wakeLock) {
-        S.wakeLock = await navigator.wakeLock.request('screen');
-        S.wakeLock.addEventListener('release', () => { S.wakeLock = null; });
-      }
-    } catch { /* https 가 아니거나 미지원 */ }
+      const lock = await navigator.wakeLock.request('screen');
+      S.wakeLock = lock;
+      lock.addEventListener('release', () => { if (S.wakeLock === lock) S.wakeLock = null; });
+    } catch { /* https 가 아니거나 미지원 · 거절 */ } finally {
+      S.wakePending = false;
+    }
   }
 
   function releaseWakeLock() {
@@ -1082,19 +1204,29 @@
   }
 
   // 작은 창(PiP): 받는 휴대폰에서 다른 앱을 쓰면서도 PC 화면을 계속 본다
-  const canPip = (v) => !!((document.pictureInPictureEnabled && !v.disablePictureInPicture) ||
-    (v.webkitSupportsPresentationMode && v.webkitSupportsPresentationMode('picture-in-picture')));
+  // 홈 화면에 추가한 웹 앱(아이폰)에서는 작은 창이 동작하지 않는다
+  const canPip = (v) => !(IS_IOS && navigator.standalone) &&
+    !!((document.pictureInPictureEnabled && !v.disablePictureInPicture) ||
+      (v.webkitSupportsPresentationMode && v.webkitSupportsPresentationMode('picture-in-picture')));
+  const PIP_FAIL = IS_IOS
+    ? '아이폰에서는 실시간 화면을 작은 창으로 띄우지 못할 때가 있어요. Safari를 앞에 둔 채로 봐 주세요'
+    : '이 브라우저에서는 작은 창으로 볼 수 없어요';
 
   async function togglePip() {
     const v = $('#remote');
     try {
-      if (document.pictureInPictureElement) await document.exitPictureInPicture();
-      else if (v.requestPictureInPicture) await v.requestPictureInPicture();
-      else if (v.webkitSetPresentationMode) {
-        v.webkitSetPresentationMode(v.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture');
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+      } else if (v.webkitPresentationMode === 'picture-in-picture') {
+        v.webkitSetPresentationMode('inline');
+      } else if (v.requestPictureInPicture) {
+        await v.requestPictureInPicture();
+      } else if (v.webkitSetPresentationMode) {
+        v.webkitSetPresentationMode('picture-in-picture');
+        setTimeout(() => { if (S.receivingFrom && v.webkitPresentationMode !== 'picture-in-picture') toast(PIP_FAIL); }, 1500);
       }
     } catch {
-      toast('이 브라우저에서는 작은 창으로 볼 수 없어요');
+      toast(PIP_FAIL);
     }
   }
 
@@ -1124,9 +1256,10 @@
     return true;
   }
 
-  async function startJoin(info) {
+  /** id: 페이지를 다시 불러와 원래 자리로 돌아갈 때 */
+  async function startJoin(info, id) {
     if (info.hostRole === 'send') {
-      await joinAsReceiver(info);
+      await joinAsReceiver(info, id);
       return;
     }
     // 상대가 모니터 → 내가 화면을 보내야 함
@@ -1137,11 +1270,11 @@
       showView('home');
       return;
     }
-    $('#pick-title').textContent = '모니터가 기다리고 있어요';
+    $('#pick-title').textContent = id ? '모니터와 다시 연결하려면 보낼 화면을 골라 주세요' : '모니터가 기다리고 있어요';
     showView('pick');
     $('#btn-pick').onclick = async () => {
       const stream = await pickScreen(); // 버튼 클릭(사용자 동작) 안에서 바로 호출해야 함
-      if (stream) await joinAsSender(info, stream);
+      if (stream) await joinAsSender(info, stream, id);
     };
   }
 
@@ -1252,7 +1385,7 @@
 
   function bindUi() {
     $('#btn-share').addEventListener('click', startShareHost);
-    $('#btn-monitor').addEventListener('click', startMonitorHost);
+    $('#btn-monitor').addEventListener('click', () => startMonitorHost());
 
     $('#join-form').addEventListener('submit', (e) => {
       e.preventDefault();
@@ -1317,6 +1450,9 @@
       showHud();
     });
     $('#btn-pip').addEventListener('click', () => { togglePip(); showHud(); });
+    $('#tap-play').addEventListener('click', tapToPlay);
+    $('#remote').addEventListener('playing', () => setTapPlay(false));
+    $('#remote').addEventListener('webkitendfullscreen', playRemote); // 아이폰 동영상 전체 화면에서 나옴
     $('#btn-reconnect-qr').addEventListener('click', () => {
       // 모니터: 보내던 기기를 기다리지 않고 QR을 다시 띄운다(그 기기가 돌아오면 다시 이어진다)
       S.receivingFrom = null;
@@ -1329,7 +1465,7 @@
       const v = $('#remote');
       v.muted = !v.muted;
       $('#btn-sound').textContent = v.muted ? '🔇' : '🔊';
-      v.play().catch(() => {});
+      playRemote();
       showHud();
     });
 
@@ -1341,8 +1477,13 @@
       if (S.session) S.session.room.byeNow(); // 창을 닫으면 상대에게 바로 알린다
     });
     window.addEventListener('pageshow', (e) => {
-      if (e.persisted && S.session) endSession('연결이 종료되었어요');
+      if (!e.persisted || !S.session) return;
+      // 뒤로 가기 등으로 얼려 두었던 페이지가 되살아남 — 연결은 이미 끊겼으니 같은 자리로 새로 연다
+      if (saveSeat()) location.reload();
+      else endSession('연결이 종료되었어요');
     });
+    // 화면 꺼짐 방지를 탭한 순간에 다시 시도(사용자 동작이 있어야 허락하는 브라우저)
+    document.addEventListener('pointerdown', () => { if (S.session && !S.wakeLock) requestWakeLock(); }, { passive: true });
     window.addEventListener('hashchange', handleHash);
   }
 
@@ -1404,7 +1545,13 @@
     }
     fillLanPickers();
     renderLanPanel();
-    handleHash();
+    // 새 QR 링크로 열었으면 그 링크가 먼저, 아니면 이 탭에서 하던 연결로 돌아간다
+    if (window.ShareviewRelay.parseLink(location.hash)) {
+      clearSeat();
+      handleHash();
+    } else {
+      resumeSeat();
+    }
   }
 
   init();

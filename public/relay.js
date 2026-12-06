@@ -13,6 +13,9 @@
  *    다시 잇기: 연결이 끊긴 손님 → hello(re, n) → 호스트가 welcome(n) + 앱에 'peer-rejoined'
  *              → 손님 앱에는 'host-back'. 보내는 쪽이 WebRTC 연결을 새로 만든다.
  *              (휴대폰이 홈 화면에 갔다 오거나 Wi-Fi 가 잠깐 끊겼을 때 QR 을 다시 찍지 않아도 된다)
+ *    다시 불러옴: 아이폰 Safari 는 뒤에 둔 페이지를 메모리에서 내렸다가 다시 불러온다.
+ *              앱이 탭 안(sessionStorage)에 둔 자리로 같은 기기 번호로 돌아온다 — 손님은 join(id) 가 곧바로 hello(re, n),
+ *              모니터(호스트)는 create(resume) 로 같은 방을 다시 열고 back 을 보내 손님이 곧바로 다시 잇게 한다.
  *
  *  박자(onTick): 숨은 탭에서도 늦어지지 않게 Worker(ticker.js)로 1초마다 — 연결 유지 ping · 상태 감시에 쓴다.
  */
@@ -68,6 +71,7 @@
   // ───────────── 링크(QR 내용) ─────────────
   const ROOM_RE = /^[A-Za-z0-9_-]{12,32}$/;
   const KEY_RE = /^[A-Za-z0-9_-]{22}$/;
+  const ID_RE = /^[A-Za-z0-9_-]{12}$/; // 기기 번호(randomId(9))
 
   /** QR/링크 글에서 방 정보를 꺼낸다. 주소 전체든 # 뒤만이든 받는다. 아니면 null */
   function parseLink(text) {
@@ -287,12 +291,13 @@
    * @param {string[]} o.brokers        중계 주소들
    * @param {boolean} o.plain           오프라인 모드(암호화 생략 — 내 PC 중계만 쓸 때)
    * @param {number} o.maxGuests
+   * @param {string} [o.id]             페이지를 다시 불러왔을 때 원래 자리(기기 번호)로 돌아가려고
    */
   function openRoom(o) {
     const sealer = makeSealer(o.key, o.plain);
     const topic = TOPIC_PREFIX + o.room;
     const R = {
-      id: randomId(9),
+      id: ID_RE.test(o.id || '') ? o.id : randomId(9),
       room: o.room,
       key: o.key,
       role: o.role,
@@ -461,6 +466,8 @@
           R.onmessage({ type: 'signal', from: m.f, data: m.data || {} });
         } else if (m.t === 'bye' && m.f === R.hostId) {
           R.onmessage({ type: 'room-closed' });
+        } else if (m.t === 'back' && m.f === R.hostId) {
+          R.onmessage({ type: 'host-reopened' }); // 호스트 페이지가 다시 열렸다 — 곧바로 다시 잇는다
         }
       }
     }
@@ -476,27 +483,36 @@
     }, 100);
   });
 
-  /** 호스트: 방을 만든다. 링크(# 뒤)를 돌려준다 */
-  async function create({ role, label, brokers, plain, maxGuests }) {
-    const room = randomId(12);
-    const key = randomId(16);
-    const R = openRoom({ role, isHost: true, room, key, hostRole: role, brokers, plain, label, maxGuests });
+  /**
+   * 호스트: 방을 만든다. 링크(# 뒤)를 돌려준다.
+   * resume: 페이지를 다시 불러온 호스트가 같은 방·열쇠·기기 번호로 다시 연다(같은 QR 그대로)
+   */
+  async function create({ role, label, brokers, plain, maxGuests, resume }) {
+    const again = resume && ROOM_RE.test(resume.room || '') && KEY_RE.test(resume.key || '') ? resume : null;
+    const room = again ? again.room : randomId(12);
+    const key = again ? again.key : randomId(16);
+    const R = openRoom({ role, isHost: true, room, key, hostRole: role, brokers, plain, label, maxGuests, id: again && again.id });
     R.fragment = linkFragment(room, key, role);
     await waitReady(R, 6000); // 중계가 늦어도 QR 은 띄운다(이어지면 상태 표시가 바뀐다)
+    if (again) R.send({ t: 'back' }); // 기다리던 손님에게 '다시 왔어요'
     return R;
   }
 
-  /** 손님: 링크로 들어간다. 호스트가 받아 주면(welcome) 돌려준다 */
-  async function join(info, { label, brokers, plain, timeoutMs = 25_000 }) {
+  /**
+   * 손님: 링크로 들어간다. 호스트가 받아 주면(welcome) 돌려준다.
+   * id: 페이지를 다시 불러온 손님이 원래 자리로 돌아갈 때 — 호스트는 '다시 이어 줘'로 받아 연결을 새로 만든다
+   */
+  async function join(info, { label, brokers, plain, timeoutMs = 25_000, id }) {
     const role = info.hostRole === 'send' ? 'recv' : 'send';
-    const R = openRoom({ role, isHost: false, room: info.room, key: info.key, hostRole: info.hostRole, brokers, plain, label, maxGuests: 0 });
+    const R = openRoom({ role, isHost: false, room: info.room, key: info.key, hostRole: info.hostRole, brokers, plain, label, maxGuests: 0, id });
+    const hello = { t: 'hello', role, label, ...(R.id === id ? { re: 1, n: randomId(6) } : {}) };
     try {
       await new Promise((resolve, reject) => {
         let tries = 0;
         const timer = setInterval(() => {
           if (R.ready() || tries > 0) {
             tries += 1;
-            R.send({ t: 'hello', role, label });
+            R.send(hello);
           }
         }, 1500);
         const done = (err) => {
@@ -512,7 +528,7 @@
         const limit = setTimeout(() => done(new Error(
           R.ready() ? '상대 기기를 찾지 못했어요. QR을 띄운 화면이 아직 열려 있는지 확인해 주세요'
             : '중계 서버에 연결하지 못했어요. 인터넷 연결을 확인해 주세요')), timeoutMs);
-        waitReady(R, 8000).then(() => { if (R._joined) { tries += 1; R.send({ t: 'hello', role, label }); } });
+        waitReady(R, 8000).then(() => { if (R._joined) { tries += 1; R.send(hello); } });
       });
     } catch (e) {
       R.leave();

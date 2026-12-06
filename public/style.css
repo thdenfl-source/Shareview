@@ -183,6 +183,8 @@ body[data-view="recv"] main { max-width: none; padding: 0; }
   padding: 16px 20px; border-radius: 14px; background: rgba(11, 29, 51, .9); border: 1px solid var(--line);
 }
 .paused span { color: var(--muted); font-size: 14px; }
+.tap-play { appearance: none; color: var(--text); font: inherit; cursor: pointer; border-color: var(--accent); }
+.tap-play strong { font-size: 18px; }
 .stage:has(#paused:not([hidden])) video,
 .stage:has(#reconnecting:not([hidden])) video { filter: brightness(.35); }
 .reconnecting { justify-items: center; }
