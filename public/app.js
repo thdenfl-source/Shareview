@@ -10,6 +10,9 @@
  *   3) 보내는 쪽이 WebRTC offer 를 만들고, 연결 정보(SDP/ICE)는 암호화되어 MQTT 중계로 오간다.
  *      (server.js 로 연 페이지는 오프라인 모드 — 그 PC 의 내장 중계를 쓴다)
  *   4) 영상은 기기 ↔ 기기로 직접 흐른다. 같은 네트워크면 인터넷을 거치지 않는다.
+ *   5) 연결이 끊기면(휴대폰이 홈 화면에 갔다 옴 · Wi-Fi 끊김) 손님이 '다시 이어 줘'(rehello)를 보내고,
+ *      보내는 쪽이 WebRTC 연결을 새로 만든다. 새 연결은 lid(연결 번호)로 옛 연결과 구별한다.
+ *      숨은 탭에서도 감시가 멈추지 않게 박자는 Worker(ticker.js)로 센다.
  */
 'use strict';
 
@@ -40,9 +43,27 @@
     inbox: Promise.resolve(), // 통로 메시지를 순서대로 처리
     receivingFrom: null,
     wakeLock: null,
-    timers: { stats: 0, hud: 0 },
+    timers: { hud: 0 },
     scan: null,
+    guest: { badSince: 0, everConnected: false, lastTry: 0 }, // 손님: 호스트와의 연결 상태
+    deadLids: new Set(), // 받는 쪽: 이미 버린 연결 번호(늦게 온 옛 신호를 무시)
+    sendTitle: '',
+    ticking: false,
   };
+
+  /** 연결이 끊겼을 때 기다리고 다시 잇는 시간 (검사에서는 SHAREVIEW_TIMING 으로 줄인다) */
+  const TIMING = {
+    retry: 5000, // 연결됐던 손님: 이만큼 끊기면 다시 잇기 시작
+    retryEvery: 10_000, // 다시 잇기 되풀이 간격
+    firstRetry: 12_000, // 처음 연결이 이만큼 안 되면 연결 정보를 다시 주고받는다(중계에서 글이 빠졌을 때)
+    giveUpFirst: 40_000, // 처음 연결을 끝내 못 하면 그만둔다
+    giveUpGuest: 120_000, // 손님: 호스트가 이만큼 돌아오지 않으면 그만둔다
+    giveUpHost: 90_000, // 호스트: 돌아오지 않는 손님을 이만큼 뒤에 정리한다
+    stale: 5000, // 이만큼 끊긴 손님 자리는 새로 온 기기에 내줄 수 있다
+    ...(window.SHAREVIEW_TIMING || {}),
+  };
+
+  const newLid = () => Math.random().toString(36).slice(2, 10);
 
   function deviceLabel() {
     const ua = navigator.userAgent;
@@ -245,16 +266,21 @@
       maxGuests: role === 'send' ? S.config.maxReceivers : 1,
     });
     S.session = { room, peerId: room.id, role, hostRole: role, isHost: true };
+    // 자리가 찼을 때: 연결이 오래 끊긴 손님(또는 들어와서 연결을 시작도 못 한 손님) 자리는 새 기기에 내준다
+    room.isStale = (id, g) => {
+      const link = S.links.get(id);
+      if (!link) return Date.now() - (g.at || 0) > 15_000;
+      return !!link.badSince && Date.now() - link.badSince > TIMING.stale;
+    };
     attachRoom(room);
-    startStatsLoop();
   }
 
   async function joinSession(info) {
     const room = await window.ShareviewRelay.join(info, relayOpts());
     S.session = { room, peerId: room.id, role: room.role, hostRole: room.hostRole, isHost: false };
+    S.guest = { badSince: 0, everConnected: false, lastTry: 0 };
     S.labels.set(room.hostId, room.hostLabel || '기기');
     attachRoom(room);
-    startStatsLoop();
     return { peers: [{ peerId: room.hostId, role: room.hostRole, isHost: true, label: room.hostLabel || '기기' }] };
   }
 
@@ -280,6 +306,16 @@
       case 'signal':
         await onSignal(msg.from, msg.data || {});
         break;
+      case 'peer-rejoined': // 끊겼던 손님이 돌아왔다 — 보내는 쪽이 연결을 새로 만든다
+        if (s.role === 'send') await connectToReceiver(msg.peer.peerId);
+        break;
+      case 'host-back': // 다시 잇기 요청에 호스트가 답했다
+        if (s.role === 'send') await connectToReceiver(s.room.hostId);
+        break;
+      case 'room-full': // 끊겨 있던 사이 내 자리를 다른 기기가 이어받았다
+        endSession(s.hostRole === 'recv' ? '그사이 다른 기기가 이 모니터에 연결했어요'
+          : '볼 수 있는 기기 수가 가득 찼어요. 잠시 뒤 QR을 다시 찍어 주세요', 'error');
+        break;
       case 'room-closed':
         endSession('상대 기기가 연결을 끝냈어요');
         break;
@@ -301,8 +337,12 @@
     stopScan();
     Object.values(S.timers).forEach((t) => { clearTimeout(t); clearInterval(t); });
     S.receivingFrom = null;
+    S.deadLids.clear();
+    S.guest = { badSince: 0, everConnected: false, lastTry: 0 };
     setPausedNotice(false);
+    renderReconnect();
     const remote = $('#remote');
+    if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
     remote.srcObject = null;
     remote.muted = true;
     releaseWakeLock();
@@ -320,6 +360,10 @@
     const link = {
       id: remoteId,
       pc,
+      lid: null, // 연결 번호 — 보내는 쪽이 정하고, 다시 이을 때마다 바뀐다
+      badSince: 0, // 끊긴 시각(포기 판단용 — 숨었다 돌아오면 새로 센다)
+      downAt: 0, // 끊긴 시각(안내 표시용)
+      everConnected: false,
       pending: [],
       restarts: 0,
       route: null,
@@ -327,7 +371,7 @@
       stats: { lastBytes: 0, lastTs: 0, totalBytes: 0, kbps: 0, w: 0, h: 0, fps: 0, rtt: null },
     };
     S.links.set(remoteId, link);
-    pc.onicecandidate = (e) => { if (e.candidate) signal(remoteId, { type: 'candidate', candidate: e.candidate.toJSON() }); };
+    pc.onicecandidate = (e) => { if (e.candidate) signal(remoteId, { type: 'candidate', candidate: e.candidate.toJSON(), lid: link.lid }); };
     pc.onconnectionstatechange = () => onLinkState(link);
     pc.oniceconnectionstatechange = () => onLinkState(link);
     if (S.session.role === 'recv') pc.ontrack = (e) => onRemoteTrack(link, e);
@@ -367,13 +411,21 @@
   async function sendOffer(link, iceRestart = false) {
     const offer = await link.pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
     await link.pc.setLocalDescription(offer);
-    await signal(link.id, { type: 'description', description: link.pc.localDescription });
+    await signal(link.id, { type: 'description', description: link.pc.localDescription, lid: link.lid });
   }
 
+  /** 보내는 쪽: 받는 기기와 WebRTC 연결을 (새로) 만든다. 다시 이을 때도 이것을 부른다 */
   async function connectToReceiver(remoteId) {
-    if (!S.stream) return;
-    if (S.links.has(remoteId)) dropLink(remoteId);
+    if (!S.stream || !S.session) return;
+    const prev = S.links.get(remoteId);
+    if (prev) dropLink(remoteId);
     const link = createLink(remoteId);
+    link.lid = newLid();
+    if (prev) { // 다시 잇기: 끊긴 시각과 '연결된 적 있음'을 이어받는다
+      link.everConnected = prev.everConnected;
+      link.badSince = prev.badSince || (prev.everConnected ? Date.now() : 0);
+      link.downAt = prev.downAt || link.badSince;
+    }
     for (const track of S.stream.getTracks()) link.pc.addTrack(track, S.stream);
     renderViewers();
     await sendOffer(link);
@@ -386,11 +438,40 @@
     }
   }
 
+  /** 받는 쪽: 보내는 쪽이 연결을 새로 만들었다(lid 가 바뀜) — 옛 연결을 버리고 새로 받는다. 화면은 새 영상이 올 때까지 그대로 */
+  function replaceRecvLink(from, old, lid) {
+    if (old) {
+      if (old.lid) S.deadLids.add(old.lid);
+      if (S.deadLids.size > 50) S.deadLids.delete(S.deadLids.values().next().value);
+      closeLink(old);
+    }
+    const link = createLink(from);
+    link.lid = lid || null;
+    if (old) {
+      link.everConnected = old.everConnected;
+      link.badSince = old.badSince || Date.now();
+      link.downAt = old.downAt || Date.now();
+    }
+    return link;
+  }
+
   async function onSignal(from, data) {
     const s = S.session;
+    if (data.type === 'reconnect') { // 호스트가 돌아와 보니 연결이 끊겨 있다 — 손님이 다시 잇기를 시작한다
+      if (!s.isHost) requestRejoin(true);
+      return;
+    }
     let link = S.links.get(from);
-    // 수신 측은 offer 보다 candidate 가 먼저 도착해도 받을 수 있게 미리 연결 객체를 만든다
-    if (!link && s.role === 'recv') link = createLink(from);
+    const lid = typeof data.lid === 'string' ? data.lid : null;
+    if (s.role === 'recv') {
+      if (lid && S.deadLids.has(lid)) return; // 버린 연결의 늦은 신호
+      // 수신 측은 offer 보다 candidate 가 먼저 도착해도 받을 수 있게 미리 연결 객체를 만든다
+      if (!link) link = replaceRecvLink(from, null, lid);
+      else if (lid && !link.lid) link.lid = lid;
+      else if (lid && link.lid !== lid) link = replaceRecvLink(from, link, lid);
+    } else if (link && lid && link.lid && lid !== link.lid) {
+      return; // 보내는 쪽: 옛 연결에 대한 답
+    }
     if (!link) return;
 
     if (data.type === 'description') {
@@ -400,7 +481,7 @@
         await flushCandidates(link);
         const answer = await link.pc.createAnswer();
         await link.pc.setLocalDescription(answer);
-        await signal(from, { type: 'description', description: link.pc.localDescription });
+        await signal(from, { type: 'description', description: link.pc.localDescription, lid: link.lid });
       } else if (desc.type === 'answer' && s.role === 'send') {
         await link.pc.setRemoteDescription(desc);
         await flushCandidates(link);
@@ -429,15 +510,18 @@
 
   function onLinkState(link) {
     const st = linkState(link);
-    if (st === 'connected') link.restarts = 0;
+    if (st === 'connected') {
+      link.restarts = 0;
+      link.badSince = 0;
+      link.downAt = 0;
+      link.everConnected = true;
+    }
     if (st === 'failed' && S.session && S.session.role === 'send' && link.restarts < 3) {
       link.restarts += 1;
       sendOffer(link, true).catch((e) => console.warn('ice restart', e));
     }
     renderViewers();
-    if (S.session && S.session.role === 'recv' && st === 'failed' && S.receivingFrom === link.id) {
-      toast('연결이 불안정해요. 다시 연결하는 중…');
-    }
+    renderReconnect();
   }
 
   function onRemoteTrack(link, e) {
@@ -450,6 +534,9 @@
     $('#wait-guest').hidden = true;
     $('#btn-sound').hidden = stream.getAudioTracks().length === 0;
     stream.onaddtrack = () => { $('#btn-sound').hidden = stream.getAudioTracks().length === 0; };
+    $('#btn-pip').hidden = !canPip(video);
+    setupMediaSession();
+    renderReconnect();
     showHud();
     requestWakeLock();
   }
@@ -588,52 +675,132 @@
     }
   }
 
-  /** 연결이 오래 끊긴(또는 끝내 이어지지 않은) 상대는 떠난 것으로 본다 — 창을 닫으며 '떠남' 글을 못 보낸 경우 */
-  function checkLinkHealth() {
+  /**
+   * 1초마다: 연결 상태 감시.
+   *  · 손님: 호스트와의 연결이 끊기면 '다시 이어 줘'(rehello)를 보낸다. 오래 못 이으면 그만둔다.
+   *  · 호스트: 돌아오지 않는 손님은 TIMING.giveUpHost 뒤에 정리한다(그 전에 돌아오면 그대로 이어진다).
+   */
+  function checkHealth() {
+    const s = S.session;
+    if (!s) return;
     const now = Date.now();
     for (const link of [...S.links.values()]) {
       if (linkState(link) === 'connected') {
         link.badSince = 0;
+        link.downAt = 0;
         link.everConnected = true;
         continue;
       }
       if (!link.badSince) link.badSince = now;
-      if (now - link.badSince > (link.everConnected ? 20_000 : 40_000)) peerGone(link);
+      if (!link.downAt) link.downAt = now; // 안내 표시용(돌아와도 다시 세지 않는다)
+      if (s.isHost && now - link.badSince > (link.everConnected ? TIMING.giveUpHost : TIMING.giveUpFirst + 5000)) peerGone(link);
     }
+    if (!S.session || s.isHost) return;
+
+    const g = S.guest;
+    const link = S.links.get(s.room.hostId);
+    if (link && linkState(link) === 'connected') {
+      g.badSince = 0;
+      g.everConnected = true;
+      return;
+    }
+    if (!g.badSince) g.badSince = now;
+    const bad = now - g.badSince;
+    if (bad > (g.everConnected ? TIMING.giveUpGuest : TIMING.giveUpFirst)) {
+      endSession(g.everConnected ? '상대 기기와 연결이 끊겼어요. QR을 다시 찍어 주세요'
+        : '직접 연결을 만들지 못했어요. 두 기기를 같은 Wi-Fi에 연결해 보세요', 'error');
+      return;
+    }
+    const first = g.everConnected ? TIMING.retry : TIMING.firstRetry;
+    const every = g.everConnected ? TIMING.retryEvery : TIMING.firstRetry;
+    if (bad > first && now - g.lastTry > every) requestRejoin();
+  }
+
+  /** 손님: 호스트에게 '다시 이어 줘'. 너무 자주 보내지 않는다(연결을 새로 만드는 중에 또 만들지 않게) */
+  function requestRejoin(force = false) {
+    const s = S.session;
+    if (!s || s.isHost) return;
+    const now = Date.now();
+    if (now - S.guest.lastTry < (force ? 3000 : 0)) return;
+    S.guest.lastTry = now;
+    s.room.rehello();
   }
 
   function peerGone(link) {
     const s = S.session;
     if (!s) return;
     const label = S.labels.get(link.id) || '상대 기기';
-    if (!s.isHost) {
-      endSession(link.everConnected ? '상대 기기와 연결이 끊겼어요'
-        : '직접 연결을 만들지 못했어요. 두 기기를 같은 Wi-Fi에 연결해 보세요', 'error');
-      return;
-    }
     s.room.guests.delete(link.id); // 다시 들어올 수 있게
     if (!link.everConnected) toast(`'${label}' 기기와 직접 연결을 만들지 못했어요. 같은 Wi-Fi에서 다시 해 보세요`, 'error');
     onServerMessage({ type: 'peer-left', peerId: link.id });
   }
 
-  function startStatsLoop() {
-    clearInterval(S.timers.stats);
-    S.timers.stats = setInterval(async () => {
-      if (!S.session) return;
-      checkLinkHealth();
-      if (!S.session) return;
-      for (const link of S.links.values()) {
+  /** 끊김 안내: 받는 화면에는 '다시 연결하는 중', 모니터로 보내는 PC에는 제목으로 */
+  function renderReconnect() {
+    const s = S.session;
+    let show = false;
+    if (s && s.role === 'recv' && S.receivingFrom) {
+      const link = S.links.get(S.receivingFrom);
+      show = !link || (linkState(link) !== 'connected' && !!link.downAt && Date.now() - link.downAt > 1500);
+    }
+    $('#reconnecting').hidden = !show;
+    $('#btn-reconnect-qr').hidden = !(show && s.isHost);
+    if (show) setPausedNotice(false);
+    if (s && s.role === 'send' && !s.isHost && S.sendTitle) {
+      const link = S.links.get(s.room.hostId);
+      const bad = S.guest.everConnected && (!link || linkState(link) !== 'connected');
+      $('#send-title').textContent = bad ? '모니터와 다시 연결하는 중…' : S.sendTitle;
+    }
+  }
+
+  /** 1초 박자(Worker — 숨은 탭에서도 늦어지지 않는다). 감시는 통계 조회가 늦어져도 매번 돈다 */
+  async function onTick() {
+    if (!S.session) return;
+    checkHealth();
+    renderReconnect();
+    if (!S.session || S.ticking) return;
+    S.ticking = true;
+    try {
+      for (const link of [...S.links.values()]) {
         try { await pollStats(link); } catch { /* 연결 종료 중 */ }
       }
       renderViewers();
       renderHudInfo();
-    }, 1000);
+    } finally {
+      S.ticking = false;
+    }
+  }
+
+  /** 화면이 다시 보일 때 · 네트워크가 돌아왔을 때 */
+  function onWake() {
+    const s = S.session;
+    if (!s) return;
+    s.room.wake(); // 중계에 곧바로 다시 붙는다(잠든 사이 끊긴 소켓)
+    // 숨어 있던(멈춰 있던) 시간은 '끊긴 시간'으로 세지 않는다 — 돌아오자마자 포기하지 않게
+    const now = Date.now();
+    for (const link of S.links.values()) if (link.badSince) link.badSince = now;
+    if (S.guest.badSince) {
+      S.guest.badSince = now;
+      S.guest.lastTry = 0;
+    }
+    // 돌아와 보니 끊겨 있으면 기다리지 않고 바로 다시 잇기 시작
+    const broken = (link) => !link || ['closed', 'failed', 'disconnected'].includes(linkState(link));
+    if (s.isHost) {
+      for (const link of S.links.values()) if (link.everConnected && broken(link)) signal(link.id, { type: 'reconnect' });
+    } else if (S.guest.everConnected && broken(S.links.get(s.room.hostId))) {
+      requestRejoin(true);
+    }
+    // iPhone 등은 백그라운드에 다녀오면 영상을 멈춰 둔다 — 연결이 살아 있으면 바로 다시 재생
+    if (S.receivingFrom) $('#remote').play().catch(() => {});
+    requestWakeLock();
+    onTick();
   }
 
   // ───────────────────────── 보내기(send) ─────────────────────────
 
   async function pickScreen() {
-    const video = { frameRate: { ideal: 30, max: 30 }, width: { max: 3840 }, height: { max: 2160 } };
+    // displaySurface: 'monitor' → 고르기 창이 '전체 화면' 쪽으로 열린다(바탕화면까지 보내려면 전체 화면이어야 한다)
+    const video = { displaySurface: 'monitor', frameRate: { ideal: 30, max: 30 }, width: { max: 3840 }, height: { max: 2160 } };
     const extra = { selfBrowserSurface: 'exclude', surfaceSwitching: 'include', systemAudio: 'include' };
     const wantAudio = !!navigator.userAgentData; // Chromium 계열(Chrome/Edge)만 화면 소리 캡처 지원
     try {
@@ -657,6 +824,7 @@
     $('#preview').srcObject = stream;
     $('#send-ended').hidden = true;
     const vt = stream.getVideoTracks()[0];
+    renderSendTip(vt);
     if (vt) {
       vt.addEventListener('ended', () => {
         if (S.stream !== stream) return;
@@ -665,6 +833,20 @@
         broadcastShareState();
       });
     }
+  }
+
+  /** 무엇을 보내는지에 따라: 바탕화면으로 가도 계속 보내지는지 알려 준다 */
+  function renderSendTip(vt) {
+    const tip = $('#send-tip');
+    const surface = vt && vt.getSettings ? vt.getSettings().displaySurface : '';
+    const TIPS = {
+      monitor: ['🖥️ 전체 화면을 보내는 중이에요. 이 창을 최소화하고 바탕화면이나 다른 프로그램으로 가도 계속 보내져요. Shareview 탭은 닫지 마세요.', ''],
+      window: ['🪟 창 하나만 보내는 중이에요. 그 창을 최소화하면 받는 쪽 화면이 멈춰요. 바탕화면까지 보내려면 🔄 화면 바꾸기 → "전체 화면"을 고르세요.', 'warn'],
+      browser: ['🌐 브라우저 탭 하나만 보내는 중이에요. 바탕화면과 다른 창은 보이지 않아요. 바탕화면까지 보내려면 🔄 화면 바꾸기 → "전체 화면"을 고르세요.', 'warn'],
+    };
+    const [text, kind] = TIPS[surface] || ['💡 이 창을 최소화하거나 다른 프로그램을 써도 계속 보내져요. Shareview 탭은 닫지 마세요.', ''];
+    tip.textContent = text;
+    tip.classList.toggle('warn', kind === 'warn');
   }
 
   function stopStream() {
@@ -709,7 +891,7 @@
       list.replaceChildren(li);
       return;
     }
-    const STATE_TEXT = { new: '준비', connecting: '연결 중', checking: '연결 중', connected: '연결됨', disconnected: '불안정', failed: '실패', closed: '끊김' };
+    const STATE_TEXT = { new: '준비', connecting: '연결 중', checking: '연결 중', connected: '연결됨', disconnected: '다시 연결 중', failed: '다시 연결 중', closed: '끊김' };
     list.replaceChildren(...links.map((link) => {
       const li = document.createElement('li');
       const name = document.createElement('span');
@@ -753,10 +935,12 @@
       return;
     }
     $('#send-qr-card').hidden = false;
+    S.sendTitle = '';
     $('#send-title').textContent = '화면을 보내는 중';
     showView('send');
     renderHostQr();
     renderViewers();
+    requestWakeLock(); // 이 창이 보이는 동안 PC 화면이 꺼지지 않게
   }
 
   async function joinAsSender(info, stream) {
@@ -776,9 +960,11 @@
     }
     $('#send-qr-card').hidden = true;
     const host = r.peers.find((p) => p.role === 'recv');
-    $('#send-title').textContent = host ? `${host.label}에 보내는 중` : '화면을 보내는 중';
+    S.sendTitle = host ? `${host.label}에 보내는 중` : '화면을 보내는 중';
+    $('#send-title').textContent = S.sendTitle;
     showView('send');
     renderViewers();
+    requestWakeLock();
     if (host) await connectToReceiver(host.peerId);
   }
 
@@ -893,6 +1079,34 @@
   function releaseWakeLock() {
     if (S.wakeLock) S.wakeLock.release().catch(() => {});
     S.wakeLock = null;
+  }
+
+  // 작은 창(PiP): 받는 휴대폰에서 다른 앱을 쓰면서도 PC 화면을 계속 본다
+  const canPip = (v) => !!((document.pictureInPictureEnabled && !v.disablePictureInPicture) ||
+    (v.webkitSupportsPresentationMode && v.webkitSupportsPresentationMode('picture-in-picture')));
+
+  async function togglePip() {
+    const v = $('#remote');
+    try {
+      if (document.pictureInPictureElement) await document.exitPictureInPicture();
+      else if (v.requestPictureInPicture) await v.requestPictureInPicture();
+      else if (v.webkitSetPresentationMode) {
+        v.webkitSetPresentationMode(v.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture');
+      }
+    } catch {
+      toast('이 브라우저에서는 작은 창으로 볼 수 없어요');
+    }
+  }
+
+  /** Chrome: 탭을 벗어날 때 작은 창으로 자동 전환을 허락하는 브라우저면 쓴다 */
+  function setupMediaSession() {
+    if (!('mediaSession' in navigator)) return;
+    try {
+      navigator.mediaSession.setActionHandler('enterpictureinpicture', () => {
+        const v = $('#remote');
+        if (S.receivingFrom && v.requestPictureInPicture && !document.pictureInPictureElement) v.requestPictureInPicture().catch(() => {});
+      });
+    } catch { /* 지원하지 않는 동작 */ }
   }
 
   // ───────────────────────── 참여(QR/링크) ─────────────────────────
@@ -1102,6 +1316,15 @@
       renderHudInfo();
       showHud();
     });
+    $('#btn-pip').addEventListener('click', () => { togglePip(); showHud(); });
+    $('#btn-reconnect-qr').addEventListener('click', () => {
+      // 모니터: 보내던 기기를 기다리지 않고 QR을 다시 띄운다(그 기기가 돌아오면 다시 이어진다)
+      S.receivingFrom = null;
+      $('#remote').srcObject = null;
+      $('#hud').hidden = true;
+      renderReconnect();
+      showHostWaiting();
+    });
     $('#btn-sound').addEventListener('click', () => {
       const v = $('#remote');
       v.muted = !v.muted;
@@ -1110,9 +1333,10 @@
       showHud();
     });
 
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && S.session && S.session.role === 'recv') requestWakeLock();
-    });
+    // 백그라운드에서 돌아왔을 때: 중계 다시 붙기 · 끊긴 연결 다시 잇기 · 화면 꺼짐 방지 다시 켜기
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') onWake(); });
+    document.addEventListener('resume', onWake); // Chrome: 얼려 두었던 탭이 풀릴 때
+    window.addEventListener('online', onWake);
     window.addEventListener('pagehide', () => {
       if (S.session) S.session.room.byeNow(); // 창을 닫으면 상대에게 바로 알린다
     });
@@ -1167,6 +1391,7 @@
     $('#btn-scan').hidden = !CAN_SCAN;
     $('#scan-note').hidden = CAN_SCAN;
 
+    window.ShareviewRelay.onTick(onTick);
     setNet('idle', '준비 중…');
     S.config = await loadConfig();
     setNet('ok', readyText());

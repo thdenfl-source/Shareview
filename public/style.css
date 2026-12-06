@@ -183,7 +183,12 @@ body[data-view="recv"] main { max-width: none; padding: 0; }
   padding: 16px 20px; border-radius: 14px; background: rgba(11, 29, 51, .9); border: 1px solid var(--line);
 }
 .paused span { color: var(--muted); font-size: 14px; }
-.stage:has(#paused:not([hidden])) video { filter: brightness(.35); }
+.stage:has(#paused:not([hidden])) video,
+.stage:has(#reconnecting:not([hidden])) video { filter: brightness(.35); }
+.reconnecting { justify-items: center; }
+.reconnecting .btn { margin-top: 8px; }
+.spinner.small { width: 28px; height: 28px; border-width: 3px; margin-bottom: 4px; }
+#send-tip { margin: 12px 0 0; }
 
 /* ── 스캔 ── */
 .scan-box { position: relative; max-width: 520px; margin: 16px auto; border-radius: var(--radius); overflow: hidden; background: #000; aspect-ratio: 4 / 3; }

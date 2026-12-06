@@ -52,7 +52,8 @@ function staticServer() {
 }
 
 function fakeScreen() {
-  navigator.mediaDevices.getDisplayMedia = async () => {
+  navigator.mediaDevices.getDisplayMedia = async (opts) => {
+    window.__gdm = opts; // 고르기 창에 무엇을 요청했나
     const c = document.createElement('canvas');
     c.width = 1280;
     c.height = 720;
@@ -72,8 +73,60 @@ function fakeScreen() {
       requestAnimationFrame(draw);
     };
     draw();
-    return c.captureStream(30);
+    const stream = c.captureStream(30);
+    const vt = stream.getVideoTracks()[0];
+    const settings = vt.getSettings.bind(vt);
+    vt.getSettings = () => ({ ...settings(), displaySurface: 'monitor' }); // '전체 화면'을 고른 것처럼
+    return stream;
   };
+}
+
+/** 모든 기기: WebRTC 연결과 중계 소켓을 기록해 둔다 — 백그라운드에서 OS 가 끊는 상황을 흉내 내려고 */
+function trackConnections() {
+  const PC = window.RTCPeerConnection;
+  window.__pcs = [];
+  window.RTCPeerConnection = function RTCPeerConnection(...a) {
+    const pc = new PC(...a);
+    window.__pcs.push(pc);
+    return pc;
+  };
+  window.RTCPeerConnection.prototype = PC.prototype;
+  const WS = window.WebSocket;
+  window.__ws = [];
+  window.WebSocket = function WebSocket(...a) {
+    const ws = new WS(...a);
+    window.__ws.push(ws);
+    return ws;
+  };
+  window.WebSocket.prototype = WS.prototype;
+  Object.assign(window.WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
+}
+
+/** 홈 화면으로 감: 탭이 숨고, 그 사이 OS 가 연결(WebRTC · 중계 소켓)을 끊어 버린 상황 */
+const goBackground = (page) => page.evaluate(() => {
+  Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+  Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+  document.dispatchEvent(new Event('visibilitychange'));
+  for (const pc of window.__pcs) pc.close();
+  for (const ws of window.__ws) ws.close();
+});
+
+/** 다시 돌아옴 */
+const comeBack = (page) => page.evaluate(() => {
+  delete document.visibilityState;
+  delete document.hidden;
+  document.dispatchEvent(new Event('visibilitychange'));
+});
+
+/** 받는 화면의 프레임이 실제로 늘어나는가 */
+async function framesFlowing(page) {
+  const count = () => page.evaluate(() => document.querySelector('#remote').getVideoPlaybackQuality().totalVideoFrames);
+  for (let i = 0; i < 10; i++) {
+    const a = await count();
+    await page.waitForTimeout(800);
+    if ((await count()) > a) return true;
+  }
+  return false;
 }
 
 async function waitForServer() {
@@ -120,7 +173,12 @@ async function main() {
     /** 새 기기(브라우저 창). 정적 모드면 공개 중계 대신 검사용 중계를 쓰게 한다 */
     const device = async (opts, name, { screen = false } = {}) => {
       const ctx = await browser.newContext(opts);
-      if (STATIC) await ctx.addInitScript((b) => { window.SHAREVIEW_BROKERS = b; }, BROKERS);
+      if (STATIC) {
+        await ctx.addInitScript((b) => { window.SHAREVIEW_BROKERS = b; }, BROKERS);
+        // 돌아오지 않는 손님 정리(실제 90초)를 검사에서는 줄인다
+        await ctx.addInitScript(() => { window.SHAREVIEW_TIMING = { giveUpHost: 25000 }; });
+      }
+      await ctx.addInitScript(trackConnections);
       if (screen) await ctx.addInitScript(fakeScreen);
       const page = await ctx.newPage();
       watch(page, name);
@@ -146,6 +204,8 @@ async function main() {
     assert.match(joinUrl, LINK_RE);
     assert.ok(joinUrl.endsWith('&h=s'), 'QR에 호스트 역할(보내기)이 들어가야 함');
     assert.ok(joinUrl.startsWith(LAN), STATIC ? 'QR에는 사이트 주소가 들어가야 함' : 'localhost 로 연 PC의 QR에는 LAN 주소가 들어가야 함');
+    assert.equal(await pc.evaluate(() => window.__gdm.video.displaySurface), 'monitor', '고르기 창은 "전체 화면" 쪽으로 열려야 함');
+    assert.match(await pc.textContent('#send-tip'), /전체 화면을 보내는 중이에요.*바탕화면/);
     await pc.waitForFunction((t) => document.querySelector('#net-chip').textContent === t, okChip);
 
     const decoded = await pc.evaluate(async () => {
@@ -182,6 +242,23 @@ async function main() {
     assert.equal(await phone.isVisible('#hud-info'), true, '연결 정보 패널이 보여야 함');
     await phone.waitForTimeout(1200);
     await shot(phone, '03-phone-receiving');
+    const pipOk = await phone.evaluate(() => !!document.pictureInPictureEnabled);
+    assert.equal(await phone.isHidden('#btn-pip'), !pipOk, '작은 창 버튼은 지원하는 브라우저에서만 보여야 함');
+
+    // 휴대폰이 홈 화면에 갔다 옴 — 그 사이 연결이 모두 끊겨도 QR 없이 저절로 다시 이어져야 한다
+    const pcs1 = await phone.evaluate(() => window.__pcs.length);
+    const tb1 = Date.now();
+    await goBackground(phone);
+    await phone.waitForSelector('#reconnecting:not([hidden])', { timeout: 10000 });
+    await shot(phone, '07-phone-reconnecting');
+    await comeBack(phone);
+    await phone.waitForFunction((n) => window.__pcs.length > n, pcs1, { timeout: 40000 }); // 새 WebRTC 연결
+    await phone.waitForSelector('#reconnecting', { state: 'hidden', timeout: 40000 });
+    assert.ok(await framesFlowing(phone), '다시 이어진 뒤 화면이 움직여야 함');
+    assert.equal(await phone.evaluate(() => document.body.dataset.view), 'recv');
+    await pc.waitForFunction(() => document.querySelector('#viewers .state').textContent === '연결됨');
+    assert.equal(await pc.textContent('#viewer-count'), '1');
+    step(`휴대폰이 백그라운드에 갔다 오며 연결이 끊겨도 저절로 다시 이어짐 (${((Date.now() - tb1) / 1000).toFixed(1)}초)`);
 
     // 두 번째 기기: 받은 링크를 붙여 넣어 접속
     const { ctx: tabCtx, page: tab0 } = await device({ ...devices['iPad Mini'] }, '태블릿');
@@ -255,10 +332,10 @@ async function main() {
     await shot(phone, '05-phone-monitor-qr');
     step('휴대폰: 모니터 모드, QR 표시');
 
-    const sendToMonitor = async (page) => {
+    const sendToMonitor = async (page, url = url2) => {
       await page.goto(PC);
       await page.waitForSelector('#net-chip[data-state="ok"]');
-      await page.fill('#join-link', url2);
+      await page.fill('#join-link', url);
       await page.click('#join-form button[type=submit]');
       await page.waitForSelector('#view-pick:not([hidden])');
       assert.match(await page.textContent('#pick-title'), /모니터가 기다리고 있어요$/);
@@ -286,6 +363,29 @@ async function main() {
     await shot(phone, '06-phone-as-monitor');
     step('연결을 유지한 채 보낼 화면 바꾸기');
 
+    // 모니터(휴대폰)가 홈 화면에 갔다 옴 — 돌아오면 보내던 PC에 알려 곧바로 다시 잇는다
+    const tb2 = Date.now();
+    const sendTitle = await pc.textContent('#send-title');
+    const pcs2 = await phone.evaluate(() => window.__pcs.length);
+    await goBackground(phone);
+    await phone.waitForSelector('#reconnecting:not([hidden])', { timeout: 10000 });
+    await comeBack(phone);
+    await phone.waitForFunction((n) => window.__pcs.length > n, pcs2, { timeout: 40000 }); // 새 WebRTC 연결
+    await phone.waitForSelector('#reconnecting', { state: 'hidden', timeout: 40000 });
+    assert.ok(await framesFlowing(phone), '다시 이어진 뒤 모니터 화면이 움직여야 함');
+    await pc.waitForFunction((t) => document.querySelector('#send-title').textContent === t, sendTitle);
+    step(`모니터가 백그라운드에 갔다 와도 보내던 PC와 저절로 다시 이어짐 (${((Date.now() - tb2) / 1000).toFixed(1)}초)`);
+
+    // 보내는 PC 쪽 연결이 끊김(Wi-Fi 끊김 등) — PC 화면에 '다시 연결하는 중'이 보였다가 저절로 이어진다
+    const tb3 = Date.now();
+    await goBackground(pc);
+    await pc.waitForFunction(() => document.querySelector('#send-title').textContent === '모니터와 다시 연결하는 중…', null, { timeout: 10000 });
+    await comeBack(pc);
+    await pc.waitForFunction((t) => document.querySelector('#send-title').textContent === t, sendTitle, { timeout: 40000 });
+    await phone.waitForSelector('#reconnecting', { state: 'hidden', timeout: 20000 });
+    assert.ok(await framesFlowing(phone), '보내는 PC가 다시 이은 뒤 모니터 화면이 움직여야 함');
+    step(`보내는 PC의 연결이 끊겨도 저절로 다시 이음 (${((Date.now() - tb3) / 1000).toFixed(1)}초)`);
+
     await pc.click('#btn-send-stop');
     await phone.waitForSelector('#wait-host:not([hidden])', { timeout: 10000 });
     step('보내던 PC가 나가면 모니터는 다시 QR 대기');
@@ -296,6 +396,37 @@ async function main() {
     await phone.evaluate(() => document.querySelector('#hud .js-leave').click()); // 조작 막대의 ✕
     await pc.waitForSelector('#view-home:not([hidden])', { timeout: 10000 });
     step('모니터가 끝내면 보내던 PC는 처음 화면으로');
+
+    if (STATIC) {
+      // 보내던 PC가 인사 없이 사라짐(배터리 · 강제 종료) → 다른 PC가 같은 QR로 모니터를 이어받을 수 있어야 한다
+      await phone.click('#btn-monitor');
+      await phone.waitForSelector('#wait-host:not([hidden])');
+      const url3 = (await phone.getAttribute('#recv-qr', 'aria-label')).replace('QR 코드: ', '');
+      const pcA = await pcCtx.newPage();
+      watch(pcA, 'PC A');
+      await sendToMonitor(pcA, url3);
+      await phone.waitForFunction(videoReady, null, { timeout: 20000 });
+      await pcA.evaluate(() => {
+        WebSocket.prototype.send = () => {};
+        BroadcastChannel.prototype.postMessage = () => {};
+      });
+      await pcA.close();
+      await phone.waitForSelector('#reconnecting:not([hidden])', { timeout: 30000 });
+      assert.equal(await phone.isVisible('#btn-reconnect-qr'), true, '모니터에는 QR 다시 띄우기 버튼');
+      await phone.waitForTimeout(6000); // 5초 넘게 끊긴 자리는 새 기기에 내준다
+      const pcs3 = await phone.evaluate(() => window.__pcs.length);
+      const pcB = await pcCtx.newPage();
+      watch(pcB, 'PC B');
+      await sendToMonitor(pcB, url3);
+      await phone.waitForFunction((n) => window.__pcs.length > n, pcs3, { timeout: 20000 });
+      await phone.waitForSelector('#reconnecting', { state: 'hidden', timeout: 20000 });
+      await phone.waitForFunction(videoReady, null, { timeout: 20000 });
+      assert.ok(await framesFlowing(phone), '이어받은 PC의 화면이 보여야 함');
+      step('보내던 PC가 인사 없이 사라지면 다른 PC가 같은 QR로 모니터를 이어받음');
+      await pcB.click('#btn-send-stop');
+      await phone.waitForSelector('#wait-host:not([hidden])', { timeout: 10000 });
+      await pcB.close();
+    }
 
     // ── 3. 잘못된 링크 ──
     await pc.fill('#join-link', 'https://example.com/#r=abc');
