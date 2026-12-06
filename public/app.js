@@ -553,17 +553,20 @@
         link.pending.push(data.candidate);
       }
     } else if ((data.type === 'paused' || data.type === 'resumed') && s.role === 'recv') {
-      setPausedNotice(data.type === 'paused', data.ios === true);
+      setPausedNotice(data.type === 'paused', data.ios === true, data.app === true);
     }
   }
 
-  /** 받는 쪽: 보내는 기기가 공유를 멈췄다는 안내. 아이폰이 보내던 중이면 무엇을 하면 되는지 알려 준다 */
-  function setPausedNotice(on, ios = false) {
+  /** 받는 쪽: 보내는 기기가 공유를 멈췄다는 안내. 아이폰이 보내던 중이면 무엇을 하면 되는지 알려 준다
+   *  ios: 아이폰 Safari(다른 화면으로 가면 멈춤) · app: 아이폰 Shareview 앱(방송이 잠시 멈춤 — 다시 시작되면 저절로 이어짐) */
+  function setPausedNotice(on, ios = false, app = false) {
     $('#paused').hidden = !on;
     if (on) {
-      $('#paused-hint').textContent = ios
-        ? '아이폰이 다른 화면으로 가서 멈췄어요. 아이폰에서 Shareview로 돌아와 ‘▶ 다시 보내기’를 누르면 이어집니다'
-        : '보내는 기기에서 다시 시작하면 자동으로 이어집니다';
+      $('#paused-hint').textContent = app
+        ? '아이폰 화면 보내기가 잠시 멈췄어요. 아이폰에서 다시 시작되면 자동으로 이어집니다'
+        : ios
+          ? '아이폰이 다른 화면으로 가서 멈췄어요. 아이폰에서 Shareview로 돌아와 ‘▶ 다시 보내기’를 누르면 이어집니다'
+          : '보내는 기기에서 다시 시작하면 자동으로 이어집니다';
     }
   }
 
@@ -1281,7 +1284,11 @@
       return;
     }
     // 상대가 모니터 → 내가 화면을 보내야 함
-    if (!CAN_SHARE) {
+    // 아이폰: Shareview 앱(방송 확장)이 있으면 앱으로 보내는 편이 낫다 — 다른 앱으로 가도 끊기지 않는다
+    $('#pick-app').hidden = !IS_IOS;
+    $('#btn-open-app').href = IS_IOS ? `shareview://open#r=${info.room}&k=${info.key}&h=r` : '#';
+    $('#btn-pick').hidden = !CAN_SHARE;
+    if (!CAN_SHARE && !IS_IOS) {
       toast(IS_MOBILE
         ? '휴대폰 브라우저는 화면 보내기를 지원하지 않아요. PC에서 연결하거나 앱 버전을 이용해 주세요'
         : '이 주소에서는 화면 캡처가 막혀 있어요. localhost 나 https 주소로 열어 주세요', 'error');

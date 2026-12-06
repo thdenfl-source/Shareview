@@ -1,0 +1,71 @@
+# Shareview 아이폰 앱 — Xcode 프로젝트 설계도(XcodeGen)
+# 직접 고치지 말고 open-in-xcode.command 를 실행하면 Shareview.xcodeproj 가 만들어지고 Xcode 가 열립니다.
+name: Shareview
+options:
+  deploymentTarget:
+    iOS: "15.0"
+  developmentLanguage: ko
+  createIntermediateGroups: true
+configFiles:
+  Debug: Config.xcconfig
+  Release: Config.xcconfig
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+    TARGETED_DEVICE_FAMILY: "1,2"
+    GENERATE_INFOPLIST_FILE: NO
+packages:
+  ShareviewKit:
+    path: ShareviewKit
+targets:
+  # 앱: 모니터 QR 찍기 · '화면 보내기 시작' 버튼 · 지금 상태
+  Shareview:
+    type: application
+    platform: iOS
+    sources:
+      - path: Shareview
+    settings:
+      base:
+        PRODUCT_NAME: Shareview
+        PRODUCT_BUNDLE_IDENTIFIER: $(SV_BUNDLE_ID)
+        INFOPLIST_FILE: Shareview/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Shareview/Shareview.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    dependencies:
+      - target: Broadcast
+      - package: ShareviewKit
+        product: ShareviewCore
+      # 방송 확장이 쓰는 WebRTC.framework 를 앱 안(Frameworks)에 함께 넣는다
+      - package: ShareviewKit
+        product: ShareviewRTC
+  # 방송 확장: iOS 가 넘겨주는 아이폰 화면을 WebRTC 로 모니터에 보낸다(다른 앱을 써도 계속)
+  Broadcast:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Broadcast
+    settings:
+      base:
+        PRODUCT_NAME: Broadcast
+        PRODUCT_BUNDLE_IDENTIFIER: $(SV_BUNDLE_ID).Broadcast
+        INFOPLIST_FILE: Broadcast/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Broadcast/Broadcast.entitlements
+    dependencies:
+      - package: ShareviewKit
+        product: ShareviewCore
+      - package: ShareviewKit
+        product: ShareviewRTC
+      - sdk: ReplayKit.framework
+schemes:
+  Shareview:
+    build:
+      targets:
+        Shareview: all
+        Broadcast: all
+    run:
+      config: Debug
+    archive:
+      config: Release

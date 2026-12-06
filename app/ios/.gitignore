@@ -1,0 +1,7 @@
+# open-in-xcode.command 가 만드는 것
+Shareview.xcodeproj/
+.tools/
+build/
+# Swift 패키지 빌드
+ShareviewKit/.build/
+ShareviewKit/.swiftpm/

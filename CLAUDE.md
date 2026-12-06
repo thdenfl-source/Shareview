@@ -1,6 +1,6 @@
 # Shareview — Claude 작업 규칙
 
-QR로 기기끼리 화면을 공유하고 휴대폰·태블릿을 보조 모니터로 쓰는 앱입니다. 지금은 웹 프로토타입(WebRTC)이고, 다음 단계는 Android/iOS 앱입니다.
+QR로 기기끼리 화면을 공유하고 휴대폰·태블릿을 보조 모니터로 쓰는 앱입니다. 웹(WebRTC)이 중심이고, 아이폰 화면 전체를 보내는 **아이폰 앱(`app/ios/`, Swift)** 이 있습니다. 다음 단계는 Android 앱입니다.
 **서버 없이** GitHub Pages(`https://thdenfl-source.github.io/Shareview/` → `public/`)에서 동작합니다. 연결 정보는 암호화되어 공개 MQTT 중계로 오가고, `server.js`는 인터넷이 없는 곳에서 쓰는 '오프라인 모드'입니다.
 전체 설명은 `README.md`를 보세요.
 
@@ -16,6 +16,7 @@ QR로 기기끼리 화면을 공유하고 휴대폰·태블릿을 보조 모니�
    node tests/e2e.js --local    # 오프라인 + 완전 로컬 모드
    ```
    화면이 바뀌는 수정이면 `--shots <폴더>`로 스크린샷을 찍어 눈으로 확인합니다. `docs/screenshots`를 갱신할 때는 `node tests/e2e.js --shots docs/screenshots`를 씁니다.
+   아이폰 앱(`app/ios/`)은 이 컨테이너에서 빌드할 수 없습니다(Swift·Xcode 없음). GitHub Actions의 **아이폰 앱** 검사(macOS: `swift test`, `tests/ios-e2e.js`, 서명 없는 iOS 빌드)로 확인합니다. 실패하면 `gh api repos/thdenfl-source/Shareview/actions/jobs/<job-id>/logs`로 기록을 읽습니다.
 3. **커밋 메시지는 한국어로** 씁니다. 한 커밋에는 하나의 주제만 담습니다.
 4. **브랜치 푸시 후 PR 생성:** 이 세션 환경에서는 `gh pr create`(GraphQL)가 막혀 있으니 REST API를 씁니다.
    ```bash
@@ -23,7 +24,7 @@ QR로 기기끼리 화면을 공유하고 휴대폰·태블릿을 보조 모니�
      -f title='<제목>' -f head='claude/<주제>' -f base='main' -F body=@<본문파일>
    ```
    PR 본문은 한국어로, `## 무엇을 고쳤나요` / `## 변경 내용` / `## 테스트` 순서로 씁니다.
-5. **GitHub Actions 통과 확인:** e2e 검사가 모두 `success`여야 합니다. 실패하면 고쳐서 다시 푸시하고, **통과 전에는 머지하지 않습니다.**
+5. **GitHub Actions 통과 확인:** e2e 검사(웹·아이폰 앱이 바뀌었으면 `ios`도)가 모두 `success`여야 합니다. 실패하면 고쳐서 다시 푸시하고, **통과 전에는 머지하지 않습니다.**
    ```bash
    gh api repos/thdenfl-source/Shareview/commits/<head-sha>/check-runs \
      --jq '.check_runs[] | {name, status, conclusion}'
@@ -63,6 +64,11 @@ QR로 기기끼리 화면을 공유하고 휴대폰·태블릿을 보조 모니�
   - 페이지가 다시 불러와져도(아이폰 Safari) 같은 자리로 돌아오도록 손님·모니터의 방 정보와 기기 번호를 **그 탭의 `sessionStorage`에만** 둡니다(`saveSeat`/`takeSeat`). 열쇠를 다른 저장소(localStorage·쿠키)나 서버로 옮기지 않습니다.
 - 아이폰 Safari를 늘 염두에 둡니다: 요소 전체 화면 없음(동영상만), 저전력 모드에서 자동 재생 막힘(`playRemote` → '탭해서 화면 보기'), 실시간 영상 작은 창 불안정.
   - 아이폰 Safari도 화면 보내기(getDisplayMedia)가 되지만 **Shareview 화면이 떠 있는 동안만**입니다(다른 앱으로 가면 캡처가 끝남). 아이폰 보내는 쪽에 "다른 앱으로 가도 계속 보내져요" 같은 안내를 띄우지 않습니다(`IOS_SEND_NOTE`).
+- **아이폰 앱(`app/ios/`)은 웹과 같은 말을 합니다.** 링크·암호·MQTT·방 규칙(hello/welcome/sig/rehello/back/bye, `lid`)은 `app/ios/ShareviewKit/Sources/ShareviewCore`(+ `ShareviewRTC/SenderSession.swift`)에 똑같이 옮겨 두었습니다. `relay.js`나 `app.js`의 신호 규칙을 바꾸면 Swift 쪽도 함께 바꾸고 `tests/ios-e2e.js`로 확인합니다.
+  - 앱과 방송 확장은 App Group(UserDefaults)으로 방 정보·기기 번호·상태를 나눕니다. 방 열쇠는 그 아이폰 안에만 둡니다.
+  - 방송 확장은 메모리가 50MB로 묶여 있습니다. 해상도(긴 쪽 1280)·초당 장수(30)를 함부로 올리지 않습니다.
+  - 아이폰 앱이 보내는 '멈춤'은 `{type:'paused', app:true}`입니다(웹 모니터가 앱에 맞는 안내를 띄움).
+  - `Shareview.xcodeproj`는 `project.yml`(XcodeGen)로 만들어 쓰고 저장소에 넣지 않습니다. 사용자는 `open-in-xcode.command`로 엽니다.
 - `public/`는 빌드 도구 없는 바닐라 JS입니다. 서버의 CSP가 `'self'`(+ 같은 주소의 `ws://`)만 허용하므로 **인라인 `<script>`·`<style>`·`style=""` 속성은 쓰지 않습니다.** JS에서 `element.style`을 바꾸는 것은 괜찮습니다.
 - 주소는 상대 경로로 씁니다(`api/config`, `vendor/…`). Pages에서는 앱이 `/Shareview/public/` 아래에 있습니다.
 - `public/vendor/`의 서드파티 파일(qrcode-generator MIT, jsQR Apache-2.0)은 수정하지 않습니다.
@@ -79,7 +85,7 @@ QR로 기기끼리 화면을 공유하고 휴대폰·태블릿을 보조 모니�
 ## 로드맵
 
 1. 실제 기기 시험 피드백 반영
-2. Flutter 앱(`app/` 폴더)
+2. 앱(`app/` 폴더)
+   - iOS(`app/ios/`, Swift): ReplayKit 방송 확장으로 화면 전체 보내기 — 만듦. 다음: 실제 아이폰 확인, NEHotspotConfiguration 자동 접속
    - Android: MediaProjection 화면 보내기, LocalOnlyHotspot으로 Wi-Fi 정보까지 담은 QR
-   - iOS: ReplayKit Broadcast Extension, NEHotspotConfiguration 자동 접속
 3. PC 확장 모니터 앱(가상 디스플레이), 휴대폰 터치로 PC 조작(DataChannel)
