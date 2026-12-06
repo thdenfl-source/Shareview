@@ -62,6 +62,7 @@ QR로 기기끼리 화면을 공유하고 휴대폰·태블릿을 보조 모니�
   - 포기하는 시간은 `TIMING`에 모아 두었습니다. 검사에서는 `window.SHAREVIEW_TIMING`으로 줄입니다.
   - 페이지가 다시 불러와져도(아이폰 Safari) 같은 자리로 돌아오도록 손님·모니터의 방 정보와 기기 번호를 **그 탭의 `sessionStorage`에만** 둡니다(`saveSeat`/`takeSeat`). 열쇠를 다른 저장소(localStorage·쿠키)나 서버로 옮기지 않습니다.
 - 아이폰 Safari를 늘 염두에 둡니다: 요소 전체 화면 없음(동영상만), 저전력 모드에서 자동 재생 막힘(`playRemote` → '탭해서 화면 보기'), 실시간 영상 작은 창 불안정.
+  - 아이폰 Safari도 화면 보내기(getDisplayMedia)가 되지만 **Shareview 화면이 떠 있는 동안만**입니다(다른 앱으로 가면 캡처가 끝남). 아이폰 보내는 쪽에 "다른 앱으로 가도 계속 보내져요" 같은 안내를 띄우지 않습니다(`IOS_SEND_NOTE`).
 - `public/`는 빌드 도구 없는 바닐라 JS입니다. 서버의 CSP가 `'self'`(+ 같은 주소의 `ws://`)만 허용하므로 **인라인 `<script>`·`<style>`·`style=""` 속성은 쓰지 않습니다.** JS에서 `element.style`을 바꾸는 것은 괜찮습니다.
 - 주소는 상대 경로로 씁니다(`api/config`, `vendor/…`). Pages에서는 앱이 `/Shareview/public/` 아래에 있습니다.
 - `public/vendor/`의 서드파티 파일(qrcode-generator MIT, jsQR Apache-2.0)은 수정하지 않습니다.

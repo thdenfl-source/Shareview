@@ -487,6 +487,38 @@ async function main() {
       await pcB.close();
     }
 
+    // 아이폰이 보내는 쪽: 브라우저로는 Shareview 화면이 떠 있는 동안만 보낼 수 있다(다른 앱으로 가면 캡처가 끝난다)
+    // — 안내가 정확해야 하고, 받는 쪽에도 무엇을 하면 되는지 보이고, '다시 보내기' 한 번으로 이어져야 한다
+    if (!(await phone.isVisible('#wait-host'))) {
+      await phone.click('#btn-monitor');
+      await phone.waitForSelector('#wait-host:not([hidden])');
+    }
+    const url4 = (await phone.getAttribute('#recv-qr', 'aria-label')).replace('QR 코드: ', '');
+    const { ctx: ipCtx, page: ip } = await device({ ...devices['iPhone 13'] }, '아이폰(보내기)', { screen: true });
+    await ip.goto(PC);
+    await ip.waitForSelector('#net-chip[data-state="ok"]');
+    assert.match(await ip.textContent('#share-note'), /Shareview 화면이 떠 있는 동안만/, '아이폰 처음 화면에 보내기 한계 안내');
+    await ip.fill('#join-link', url4);
+    await ip.click('#join-form button[type=submit]');
+    await ip.waitForSelector('#view-pick:not([hidden])');
+    await ip.click('#btn-pick');
+    await phone.waitForFunction(videoReady, null, { timeout: 20000 });
+    assert.match(await ip.textContent('#send-tip'), /Shareview 화면이 떠 있는 동안만/, '아이폰에는 "다른 앱으로 가도 계속 보내져요"라고 하면 안 됨');
+    assert.equal(await ip.isVisible('#ios-full-guide'), true, '아이폰 전체 화면 보내기 안내');
+    await ip.evaluate(() => document.querySelector('#preview').srcObject.getVideoTracks()[0].dispatchEvent(new Event('ended'))); // 다른 앱으로 감
+    await phone.waitForSelector('#paused:not([hidden])', { timeout: 10000 });
+    assert.match(await phone.textContent('#paused-hint'), /아이폰에서 Shareview로 돌아와/);
+    await ip.waitForSelector('#send-ended:not([hidden])');
+    await shot(ip, '09-iphone-send-ended');
+    await shot(phone, '10-monitor-iphone-paused');
+    await ip.click('#btn-repick');
+    await phone.waitForSelector('#paused', { state: 'hidden', timeout: 10000 });
+    assert.ok(await framesFlowing(phone), '다시 보낸 뒤 모니터 화면이 움직여야 함');
+    step('아이폰이 보낼 때: 정확한 안내, 멈추면 받는 쪽에도 아이폰 안내, "다시 보내기" 한 번으로 이어짐');
+    await ip.click('#btn-send-stop');
+    await phone.waitForSelector('#wait-host:not([hidden])', { timeout: 10000 });
+    await ipCtx.close();
+
     // ── 3. 잘못된 링크 ──
     await pc.fill('#join-link', 'https://example.com/#r=abc');
     await pc.click('#join-form button[type=submit]');
