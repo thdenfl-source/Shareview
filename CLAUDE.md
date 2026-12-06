@@ -1,0 +1,69 @@
+# Shareview — Claude 작업 규칙
+
+QR로 기기끼리 화면을 공유하고 휴대폰·태블릿을 보조 모니터로 쓰는 앱입니다. 지금은 웹 프로토타입(WebRTC)이고, 다음 단계는 Android/iOS 앱입니다.
+전체 설명은 `README.md`를 보세요.
+
+## 작업 흐름 (반드시 지킬 것)
+
+저장소 주인이 **PR 생성부터 머지까지** 맡겼습니다. 코드를 수정할 때마다 아래 순서를 따르세요.
+
+1. **`main`에 직접 커밋·푸시하지 않습니다.** 최신 `main`에서 `claude/<주제>` 브랜치를 만들어 작업합니다.
+2. **로컬 테스트:** 두 모드 모두 통과해야 합니다.
+   ```bash
+   node tests/e2e.js
+   node tests/e2e.js --local
+   ```
+   화면이 바뀌는 수정이면 `--shots <폴더>`로 스크린샷을 찍어 눈으로 확인합니다. `docs/screenshots`를 갱신할 때는 `node tests/e2e.js --shots docs/screenshots`를 씁니다.
+3. **커밋 메시지는 한국어로** 씁니다. 한 커밋에는 하나의 주제만 담습니다.
+4. **브랜치 푸시 후 PR 생성:** 이 세션 환경에서는 `gh pr create`(GraphQL)가 막혀 있으니 REST API를 씁니다.
+   ```bash
+   gh api repos/thdenfl-source/Shareview/pulls \
+     -f title='<제목>' -f head='claude/<주제>' -f base='main' -F body=@<본문파일>
+   ```
+   PR 본문은 한국어로, `## 무엇을 고쳤나요` / `## 변경 내용` / `## 테스트` 순서로 씁니다.
+5. **GitHub Actions 통과 확인:** e2e 검사가 모두 `success`여야 합니다. 실패하면 고쳐서 다시 푸시하고, **통과 전에는 머지하지 않습니다.**
+   ```bash
+   gh api repos/thdenfl-source/Shareview/commits/<head-sha>/check-runs \
+     --jq '.check_runs[] | {name, status, conclusion}'
+   ```
+6. **머지:** 테스트를 통과한 PR은 따로 묻지 않고 **스쿼시 머지**합니다.
+   ```bash
+   gh api -X PUT repos/thdenfl-source/Shareview/pulls/<번호>/merge \
+     -f merge_method=squash -f sha=<head-sha> -f commit_title='<제목> (#<번호>)' -F commit_message=@<메시지파일>
+   ```
+7. **머지가 끝나면 알림을 보냅니다:** `PushNotification`으로 한 줄(200자 이내) 알립니다. PR 번호, 무엇이 바뀌었는지, 테스트 결과를 담습니다.
+8. **로컬 `main` 동기화:**
+   ```bash
+   git fetch --depth=5 origin +refs/heads/main:refs/remotes/origin/main && git checkout main && git reset --hard origin/main
+   ```
+
+**먼저 물어볼 것:** 되돌리기 어렵거나 저장소 바깥에 영향을 주는 일은 머지 전에 저장소 주인에게 확인합니다. 예를 들면 저장소 설정·공개 범위 변경, 파일 대량 삭제, 비밀값이 들어갈 수 있는 변경, 외부 서비스 배포입니다.
+
+## 환경 메모
+
+- 원격 브랜치 삭제(`git push --delete`, REST)는 세션 프록시에서 막혀 있습니다. 머지한 브랜치는 남겨 두고, 저장소 설정 "Automatically delete head branches"를 권하세요.
+- GitHub Pages가 켜져 있을 수 있습니다. 하지만 이 앱은 `server.js`가 있어야 동작하므로 Pages에서는 "서버 연결 안 됨"이 뜹니다.
+- Playwright는 세션에 미리 설치되어 있으면 그대로 씁니다(`require('playwright')`). CI에서는 `npm install --no-save playwright`로 설치합니다.
+
+## 코드 원칙
+
+- `server.js`는 **외부 의존성 없이** 유지합니다. Node.js 18 이상만 있으면 `node server.js`로 실행되어야 합니다.
+- `public/`는 빌드 도구 없는 바닐라 JS입니다. 서버의 CSP가 `'self'`만 허용하므로 **인라인 `<script>`·`<style>`·`style=""` 속성은 쓰지 않습니다.** JS에서 `element.style`을 바꾸는 것은 괜찮습니다.
+- `public/vendor/`의 서드파티 파일(qrcode-generator MIT, jsQR Apache-2.0)은 수정하지 않습니다.
+- 사용자에게 보이는 문구는 **한국어**로 씁니다. 기기 이름 뒤에 조사가 바로 붙지 않게 씁니다.
+  - 예: `'Android 폰' 모니터가` (O), `Android 폰가` (X)
+- 사용자 입력이나 다른 기기에서 온 문자열은 `textContent`로만 넣고, `innerHTML`은 쓰지 않습니다.
+- 동작이 바뀌면 `tests/e2e.js`에 확인 단계를 함께 추가합니다.
+
+## 소통 방식
+
+- 한국어로, 친절하고 따뜻한 말투로 답합니다.
+- **검증 범위를 정직하게 구분합니다:** 자동 테스트(헤드리스 Chromium, 가짜 화면)로 확인한 것과, 실제 휴대폰(특히 iPhone Safari)·실제 핫스팟에서 확인한 것을 따로 말합니다.
+
+## 로드맵
+
+1. 실제 기기 시험 피드백 반영
+2. Flutter 앱(`app/` 폴더)
+   - Android: MediaProjection 화면 보내기, LocalOnlyHotspot으로 Wi-Fi 정보까지 담은 QR
+   - iOS: ReplayKit Broadcast Extension, NEHotspotConfiguration 자동 접속
+3. PC 확장 모니터 앱(가상 디스플레이), 휴대폰 터치로 PC 조작(DataChannel)
