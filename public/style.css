@@ -191,6 +191,10 @@ body[data-view="recv"] main { max-width: none; padding: 0; }
 .reconnecting .btn { margin-top: 8px; }
 .spinner.small { width: 28px; height: 28px; border-width: 3px; margin-bottom: 4px; }
 #send-tip { margin: 12px 0 0; }
+.send-ended { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 0 0 12px; }
+.send-ended .btn { margin-left: auto; }
+#ios-full-guide { margin: 12px 0 0; }
+#ios-full-guide p { margin: 0 0 8px; }
 
 /* ── 스캔 ── */
 .scan-box { position: relative; max-width: 520px; margin: 16px auto; border-radius: var(--radius); overflow: hidden; background: #000; aspect-ratio: 4 / 3; }

@@ -123,11 +123,11 @@
             <h2 id="send-title">화면을 보내는 중</h2>
             <button id="btn-send-stop" class="btn danger" type="button">공유 끝내기</button>
           </div>
+          <div id="send-ended" class="note warn send-ended" role="status" hidden>
+            <span>화면 보내기가 멈췄어요. 받는 기기에는 '일시 중지'로 보여요.</span>
+            <button id="btn-repick" class="btn primary" type="button">▶ 다시 보내기</button>
+          </div>
           <video id="preview" class="preview" autoplay muted playsinline></video>
-          <p id="send-ended" class="note warn" hidden>
-            화면 공유가 멈췄어요. 받는 기기에는 '일시 중지'로 보입니다.
-            <button id="btn-repick" class="btn small" type="button">다시 선택</button>
-          </p>
           <div class="controls">
             <button id="btn-change" class="btn" type="button">🔄 화면 바꾸기</button>
             <label class="quality">화질
@@ -140,6 +140,14 @@
             </label>
           </div>
           <p id="send-tip" class="note"></p>
+          <details id="ios-full-guide" class="note fold" hidden>
+            <summary>📱 아이폰 화면 전체를 계속 보내려면</summary>
+            <p>브라우저로는 할 수 없어요. 아이폰은 Safari 밖의 화면(홈 화면·다른 앱)을 웹 페이지에 넘겨주지 않기 때문이에요.</p>
+            <ol class="guide">
+              <li><b>지금 바로: 아이폰 '화면 미러링'(AirPlay)</b> — 제어 센터(오른쪽 위에서 아래로 쓸기) → <b>화면 미러링</b> → 받을 기기 선택. Mac, Apple TV, AirPlay를 지원하는 TV는 바로 받을 수 있어요. 갤럭시 탭·휴대폰과 Windows PC는 AirPlay 수신 앱을 따로 설치해야 해요. (이 방법은 Shareview를 거치지 않아요.)</li>
+              <li><b>Shareview 아이폰 앱(준비 중)</b> — 제어 센터의 화면 기록 버튼으로 시작하면 다른 앱을 써도 계속 보내져요.</li>
+            </ol>
+          </details>
           <h3>받는 기기 <span id="viewer-count" class="count">0</span></h3>
           <ul id="viewers" class="viewers">
             <li class="empty">아직 연결된 기기가 없어요</li>
@@ -160,7 +168,7 @@
 
         <div id="paused" class="paused" role="status" hidden>
           <strong>⏸ 화면 공유가 멈췄어요</strong>
-          <span>보내는 기기에서 다시 시작하면 자동으로 이어집니다</span>
+          <span id="paused-hint">보내는 기기에서 다시 시작하면 자동으로 이어집니다</span>
         </div>
 
         <div id="reconnecting" class="paused reconnecting" role="status" hidden>

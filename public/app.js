@@ -488,7 +488,7 @@
     for (const track of S.stream.getTracks()) link.pc.addTrack(track, S.stream);
     renderViewers();
     await sendOffer(link);
-    if (S.paused) signal(remoteId, { type: 'paused' });
+    if (S.paused) signal(remoteId, pausedSignal());
   }
 
   async function flushCandidates(link) {
@@ -553,18 +553,25 @@
         link.pending.push(data.candidate);
       }
     } else if ((data.type === 'paused' || data.type === 'resumed') && s.role === 'recv') {
-      setPausedNotice(data.type === 'paused');
+      setPausedNotice(data.type === 'paused', data.ios === true);
     }
   }
 
-  /** 받는 쪽: 보내는 기기가 공유를 멈췄다는 안내 */
-  function setPausedNotice(on) {
+  /** 받는 쪽: 보내는 기기가 공유를 멈췄다는 안내. 아이폰이 보내던 중이면 무엇을 하면 되는지 알려 준다 */
+  function setPausedNotice(on, ios = false) {
     $('#paused').hidden = !on;
+    if (on) {
+      $('#paused-hint').textContent = ios
+        ? '아이폰이 다른 화면으로 가서 멈췄어요. 아이폰에서 Shareview로 돌아와 ‘▶ 다시 보내기’를 누르면 이어집니다'
+        : '보내는 기기에서 다시 시작하면 자동으로 이어집니다';
+    }
   }
+
+  const pausedSignal = () => ({ type: 'paused', ios: IS_IOS });
 
   /** 보내는 쪽: 모든 받는 기기에 멈춤/재개 알리기 */
   function broadcastShareState() {
-    for (const link of S.links.values()) signal(link.id, { type: S.paused ? 'paused' : 'resumed' });
+    for (const link of S.links.values()) signal(link.id, S.paused ? pausedSignal() : { type: 'resumed' });
   }
 
   function onLinkState(link) {
@@ -852,6 +859,8 @@
     }
     // iPhone 등은 백그라운드에 다녀오면 영상을 멈춰 둔다 — 연결이 살아 있으면 바로 다시 재생
     if (S.receivingFrom) playRemote();
+    // 보내던 화면이 멈춰 있으면(아이폰이 다른 앱에 다녀옴 등) '다시 보내기'를 바로 눈앞에
+    if (s.role === 'send' && S.paused) $('#send-ended').scrollIntoView({ block: 'center', behavior: 'smooth' });
     requestWakeLock();
     onTick();
   }
@@ -898,6 +907,13 @@
   /** 무엇을 보내는지에 따라: 바탕화면으로 가도 계속 보내지는지 알려 준다 */
   function renderSendTip(vt) {
     const tip = $('#send-tip');
+    $('#ios-full-guide').hidden = !IS_IOS;
+    if (IS_IOS) {
+      // 아이폰·아이패드 브라우저는 Safari 가 앞에 있을 때만 화면을 넘겨준다(다른 앱으로 가면 캡처가 끝난다)
+      tip.textContent = IOS_SEND_NOTE;
+      tip.classList.add('warn');
+      return;
+    }
     const surface = vt && vt.getSettings ? vt.getSettings().displaySurface : '';
     const TIPS = {
       monitor: ['🖥️ 전체 화면을 보내는 중이에요. 이 창을 최소화하고 바탕화면이나 다른 프로그램으로 가도 계속 보내져요. Shareview 탭은 닫지 마세요.', ''],
@@ -908,6 +924,8 @@
     tip.textContent = text;
     tip.classList.toggle('warn', kind === 'warn');
   }
+
+  const IOS_SEND_NOTE = '📱 아이폰 브라우저는 Shareview 화면이 떠 있는 동안만 보낼 수 있어요. 홈 화면·다른 앱·다른 탭으로 가면 멈추고, 돌아와서 ▶ 다시 보내기를 누르면 같은 연결로 이어져요.';
 
   function stopStream() {
     if (S.stream) for (const t of S.stream.getTracks()) t.stop();
@@ -1528,6 +1546,11 @@
       note.textContent = IS_MOBILE
         ? '휴대폰 브라우저는 자기 화면을 캡처할 수 없어 "내 화면 보내기"는 앱 버전에서 지원할 예정이에요. 지금은 이 기기를 모니터로 쓰거나, PC 화면을 받아 볼 수 있어요.'
         : '이 주소(http)에서는 브라우저가 화면 캡처를 막아요. https 사이트 주소로 열거나, 오프라인 모드라면 서버를 켠 PC에서 http://localhost 로 열어 주세요.';
+    }
+    if (CAN_SHARE && IS_IOS) {
+      const note = $('#share-note');
+      note.hidden = false;
+      note.textContent = IOS_SEND_NOTE;
     }
     $('#btn-scan').hidden = !CAN_SCAN;
     $('#scan-note').hidden = CAN_SCAN;
