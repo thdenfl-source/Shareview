@@ -150,6 +150,22 @@ async function main() {
     await pc.waitForFunction(() => document.querySelector('#viewer-count').textContent === '2');
     step('태블릿: 코드로 접속, 동시 시청 2대');
 
+    // 보내는 쪽에서 브라우저의 '공유 중지'를 누른 상황 → 받는 기기들에 일시 중지 안내
+    await pc.evaluate(() => document.querySelector('#preview').srcObject.getVideoTracks()[0].dispatchEvent(new Event('ended')));
+    await pc.waitForSelector('#send-ended:not([hidden])');
+    await phone.waitForSelector('#paused:not([hidden])', { timeout: 10000 });
+    await tab.waitForSelector('#paused:not([hidden])', { timeout: 10000 });
+    await shot(phone, '04-phone-paused');
+    await pc.click('#btn-repick');
+    await phone.waitForSelector('#paused', { state: 'hidden', timeout: 10000 });
+    await tab.waitForSelector('#paused', { state: 'hidden', timeout: 10000 });
+    await pc.waitForSelector('#send-ended', { state: 'hidden' });
+    const fa = await phone.evaluate(() => document.querySelector('#remote').getVideoPlaybackQuality().totalVideoFrames);
+    await pc.waitForTimeout(1500);
+    const fb = await phone.evaluate(() => document.querySelector('#remote').getVideoPlaybackQuality().totalVideoFrames);
+    assert.ok(fb > fa, `다시 시작한 뒤 프레임이 들어와야 함 (${fa} → ${fb})`);
+    step('보내는 쪽이 공유를 멈추면 받는 기기에 일시 중지 안내, 다시 고르면 자동으로 이어짐');
+
     await pc.click('#btn-send-stop');
     await phone.waitForSelector('#view-home:not([hidden])', { timeout: 10000 });
     await tab.waitForSelector('#view-home:not([hidden])', { timeout: 10000 });

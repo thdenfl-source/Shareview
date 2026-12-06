@@ -119,7 +119,8 @@
           </div>
           <video id="preview" class="preview" autoplay muted playsinline></video>
           <p id="send-ended" class="note warn" hidden>
-            화면 공유가 멈췄어요. <button id="btn-repick" class="btn small" type="button">다시 선택</button>
+            화면 공유가 멈췄어요. 받는 기기에는 '일시 중지'로 보입니다.
+            <button id="btn-repick" class="btn small" type="button">다시 선택</button>
           </p>
           <div class="controls">
             <button id="btn-change" class="btn" type="button">🔄 화면 바꾸기</button>
@@ -144,6 +145,11 @@
     <section id="view-recv" class="view stage-view" hidden>
       <div id="stage" class="stage">
         <video id="remote" autoplay muted playsinline></video>
+
+        <div id="paused" class="paused" role="status" hidden>
+          <strong>⏸ 화면 공유가 멈췄어요</strong>
+          <span>보내는 기기에서 다시 시작하면 자동으로 이어집니다</span>
+        </div>
 
         <div id="wait-host" class="wait" hidden>
           <h2>보낼 기기에서 이 QR을 찍거나 코드를 입력하세요</h2>
