@@ -23,7 +23,8 @@ QR 코드 한 번으로 기기끼리 화면을 공유하거나, 휴대폰·태�
 | 같은 Wi-Fi·핫스팟에서 **모바일 데이터 없이** 연결 | ✅ | 화면에 `로컬 직접` 표시 |
 | 인터넷으로 원격 연결 | ✅ | 따로 할 일 없음. 통신사 망끼리는 막힐 수 있음 → [5장](#5-인터넷-원격-연결) |
 | 인터넷이 아예 없는 곳 | ✅ | PC에서 **오프라인 모드**(`node server.js`) → [2장](#2-시작하기) |
-| 휴대폰 화면 → 다른 기기 | ⏳ 앱 버전 | Android 브라우저는 화면 캡처 불가. 아이폰 Safari는 **Shareview 화면이 떠 있는 동안만** 보냄(다른 앱으로 가면 멈춤) → [아이폰에서 쓸 때](#아이폰에서-쓸-때), [8장](#8-다음-단계-android--ios-앱) |
+| 아이폰 화면 전체 → 다른 기기 | ✅ **아이폰 앱**(직접 설치) | 다른 앱·홈 화면으로 가도 계속 보냄. Mac에서 무료 Apple ID로 설치 → [아이폰 앱 안내](app/ios/README.md). Safari로는 **Shareview 화면이 떠 있는 동안만** 보냄 → [아이폰에서 쓸 때](#아이폰에서-쓸-때) |
+| Android 화면 → 다른 기기 | ⏳ 앱 버전 | Android 브라우저는 화면 캡처 불가 → [8장](#8-다음-단계-android--ios-앱) |
 | Wi-Fi 정보까지 담은 QR(찍으면 자동으로 Wi-Fi 연결) | 🔶 일부 | 지금은 "Wi-Fi QR"과 "연결 QR"을 따로 보여줌. 앱 버전에서 QR 하나로 합칠 예정 |
 
 ---
@@ -91,7 +92,8 @@ QR 코드 한 번으로 기기끼리 화면을 공유하거나, 휴대폰·태�
   - 받는 쪽에는 "아이폰이 다른 화면으로 가서 멈췄어요"가 보이고, 아이폰에서 Shareview로 돌아와 **▶ 다시 보내기**를 누르면 QR 없이 같은 연결로 이어집니다.
 - **아이폰 화면 전체를 계속 보내려면**(다른 앱을 쓰면서):
   1. **지금 바로**: 아이폰 기본 기능 **화면 미러링(AirPlay)** — 제어 센터 → 화면 미러링 → 받을 기기. Mac, Apple TV, AirPlay를 지원하는 TV는 바로 받고, 갤럭시 탭·휴대폰과 Windows PC는 AirPlay 수신 앱이 따로 필요합니다. 이 방법은 Shareview를 거치지 않아요.
-  2. **Shareview 아이폰 앱(준비 중)**: ReplayKit 방송 확장(Broadcast Upload Extension)으로, 제어 센터의 화면 기록 버튼에서 시작하면 다른 앱을 써도 계속 보내집니다. 만들려면 Mac과 Xcode가 필요해요([8장](#8-다음-단계-android--ios-앱)).
+  2. **Shareview 아이폰 앱**: iOS 화면 기록(방송) 기능으로 보내서 **다른 앱을 써도 계속 보내집니다.** 받는 쪽은 지금 웹 페이지 그대로예요. 아직 App Store에는 없어서 Mac에서 무료 Apple ID로 직접 설치합니다(7일마다 다시 설치) → **[아이폰 앱 설치·사용 안내](app/ios/README.md)**
+     - 아이폰 카메라로 모니터 QR을 찍어 Safari가 열리면 **📱 Shareview 앱으로 보내기**를 눌러 앱으로 넘어갈 수 있어요.
 
 ### C. 여러 기기에 동시에 보여주기
 - A 방식에서 여러 기기가 같은 QR(링크)로 들어오면 됩니다. 브리핑할 때 태블릿 여러 대에 같은 화면을 띄우는 식으로 쓸 수 있어요. 최대 8대입니다. (오프라인 모드에서는 `MAX_RECEIVERS`로 바꿀 수 있어요.)
@@ -207,6 +209,8 @@ Shareview/
 ├─ start-local-windows.bat Windows 실행 (완전 로컬 모드: 외부 통신 없음)
 ├─ start-mac.command      Mac 오프라인 모드 실행
 ├─ tests/e2e.js          두 기기 연결 자동 테스트 (Playwright)
+├─ tests/ios-e2e.js      아이폰 앱 보내기 코드 → 웹 모니터 연결 시험 (macOS)
+├─ app/ios/              ← 아이폰 앱(Swift): 화면 기록(방송 확장)으로 화면 전체 보내기 → app/ios/README.md
 ├─ public/               ← 앱 (빌드 없이 그대로)
 │  ├─ index.html, style.css
 │  ├─ relay.js            서버 없는 연결: 방·QR 링크, 암호화, MQTT 중계, 다시 잇기
@@ -225,7 +229,7 @@ Shareview/
 
 | 항목 | Android (Kotlin) | iPhone (Swift) |
 |---|---|---|
-| 내 화면 캡처 | `MediaProjection` + 포그라운드 서비스(`mediaProjection` 타입) | **ReplayKit Broadcast Upload Extension** (시스템 전체 화면, 메모리 50MB 제한) |
+| 내 화면 캡처 | `MediaProjection` + 포그라운드 서비스(`mediaProjection` 타입) | ✅ **ReplayKit Broadcast Upload Extension** (시스템 전체 화면, 메모리 50MB 제한) — `app/ios/` |
 | 영상 전송 | WebRTC (libwebrtc) — 받는 쪽은 지금 웹페이지 그대로 | WebRTC (libwebrtc) |
 | 데이터 없는 직접 연결 | `WifiManager.startLocalOnlyHotspot()` → 인터넷 공유 없는 전용 Wi-Fi 생성 → **SSID·암호·접속정보를 QR 하나에** | 앱이 핫스팟을 만들 수는 없음. 대신 `NEHotspotConfiguration`으로 Android가 만든 Wi-Fi에 **자동 접속** |
 | 같은 OS끼리 직접 연결 | Wi-Fi Direct (Android↔Android) | MultipeerConnectivity / AWDL (Apple↔Apple) |
@@ -233,7 +237,8 @@ Shareview/
 | 폰 쪽 "확장 화면" | `VirtualDisplay` / `Presentation`으로 **앱 자신의** 화면(지도·문서 등)을 다른 기기에 띄우기 가능. 다른 앱은 제한 | 불가 |
 
 - **Android ↔ iPhone 사이에는 Wi-Fi Direct가 호환되지 않습니다.** 그래서 두 OS를 섞어 쓸 때는 "Android가 전용 핫스팟을 만들고, 상대는 QR로 접속"하는 방식이 가장 현실적이에요.
-- 한 코드로 두 플랫폼을 함께 만들고 싶다면 **Flutter + flutter_webrtc**를 추천합니다. Android(MediaProjection)와 iOS(Broadcast Extension) 화면 공유를 모두 지원해요. 빌드하려면 Android Studio가, iPhone용으로는 **Mac + Xcode**가 필요합니다. App Store나 TestFlight로 배포하려면 Apple 개발자 등록(연 $99)도 필요해요.
+- **아이폰 앱은 Swift로 먼저 만들었습니다**(`app/ios/`). 방송 확장은 메모리가 50MB로 묶여 있어, 가벼운 네이티브 코드가 안전하기 때문이에요. 웹과 같은 연결 방식(QR 링크·암호화 중계·WebRTC)을 그대로 쓰므로 받는 쪽은 지금 웹 페이지 그대로입니다. App Store나 TestFlight로 배포하려면 Apple 개발자 등록(연 $99)이 필요해요.
+- Android 앱도 같은 연결 방식을 따르면 됩니다. Kotlin 네이티브나 Flutter + flutter_webrtc 모두 가능해요. 빌드하려면 Android Studio가 필요합니다.
 - PC용 진짜 확장 모니터 앱(가상 디스플레이 드라이버 내장)이나 **휴대폰 터치 → PC 마우스 입력**(WebRTC DataChannel)은 그다음 단계로 좋습니다.
 
 ---
@@ -247,7 +252,8 @@ Shareview/
   - 다만 실제 휴대폰 OS가 앱을 백그라운드로 보낼 때의 동작(얼마나 오래 살려 두는지 등)은 흉내만 낸 것입니다.
   - 정적 사이트 모드 시험은 공개 중계 대신 같은 PC의 중계를 '공개 중계'처럼 써서 했습니다. 화면 캡처는 테스트용 가짜 화면으로 대신했어요.
   - **아직 확인하지 못한 것**: 실제 GitHub Pages 주소와 실제 공개 중계, 실제 휴대폰(특히 iPhone Safari), 실제 핫스팟. 처음 써 보실 때 이 부분을 같이 봐 주세요.
-- **휴대폰 화면 보내기**: Android 브라우저(Chrome·삼성 인터넷)는 자기 화면 캡처(getDisplayMedia)를 지원하지 않습니다. 아이폰 Safari는 최신 버전에서 되지만, Shareview 화면이 떠 있는 동안만 보냅니다(다른 앱으로 가면 iOS가 캡처를 끝냄). 휴대폰 화면 전체를 계속 보내는 기능은 앱 버전에서 만듭니다([8장](#8-다음-단계-android--ios-앱)).
+- **휴대폰 화면 보내기**: Android 브라우저(Chrome·삼성 인터넷)는 자기 화면 캡처(getDisplayMedia)를 지원하지 않습니다. 아이폰 Safari는 최신 버전에서 되지만, Shareview 화면이 떠 있는 동안만 보냅니다(다른 앱으로 가면 iOS가 캡처를 끝냄). 아이폰 화면 전체를 계속 보내려면 **[아이폰 앱](app/ios/README.md)** 을 쓰세요. Android 앱은 아직입니다([8장](#8-다음-단계-android--ios-앱)).
+- **아이폰 앱의 검증 범위**: GitHub Actions의 Mac에서 ① 웹과 같은 암호·MQTT 값을 쓰는지(`swift test`), ② 앱과 같은 보내기 코드를 Mac 검사기로 돌려 헤드리스 Chromium 웹 모니터에 가짜 아이폰 화면을 보냈을 때 화면 수신·일시 멈춤·끊김 뒤 다시 잇기·모니터 다시 불러오기·끝내기가 맞게 되는지(`tests/ios-e2e.js`), ③ 서명 없는 iOS 빌드와 앱 묶음(방송 확장·WebRTC·App Group 이름)을 확인합니다. **실제 아이폰**에서의 화면 기록 프레임, 화면 회전, 메모리 50MB 안에서의 동작, 무료 Apple ID의 App Group 서명은 자동으로 확인할 수 없어 직접 써 보며 확인해야 합니다.
 - **받는 휴대폰의 백그라운드**: 휴대폰 브라우저는 홈 화면으로 가면 영상을 멈추고, 오래 두면 연결도 끊습니다. 돌아오면 저절로 다시 이어지지만, 그동안 계속 보려면 **⧉ 작은 창**을 쓰세요(아이폰은 안 될 수 있음). 화면 꺼짐 방지는 https 주소로 연 페이지가 보이는 동안만 동작합니다.
 - **보내는 PC**: 절전·잠자기에 들어가면 연결이 끊깁니다. 오래 보여 줄 때는 PC 전원 설정에서 잠자기를 꺼 두세요. (Shareview 창이 보이는 동안에는 화면 꺼짐을 막습니다.)
 - **공개 중계는 무료 시험용 서버**라서 가끔 느리거나 멈출 수 있습니다. 세 곳에 동시에 붙으니 하나만 살아 있어도 됩니다. 모두 안 되면 오프라인 모드를 쓰세요.
@@ -273,8 +279,16 @@ npm install --no-save playwright && npx playwright install chromium
 npm test                       # 또는 npm run test:static / npm run test:local
 ```
 
+아이폰 앱(`app/ios/`)이나 웹이 바뀌면 **아이폰 앱** 검사가 GitHub의 Mac에서 따로 돌아갑니다(`.github/workflows/ios.yml`).
+Mac에서 직접 돌려 보려면:
+```bash
+cd app/ios/ShareviewKit && swift test && swift build --product sv-sender-demo && cd ../../..
+node tests/ios-e2e.js --demo app/ios/ShareviewKit/.build/debug/sv-sender-demo
+```
+
 ## 라이선스
 - 앱 코드: MIT (`LICENSE`)
+- 아이폰 앱이 쓰는 WebRTC: Google WebRTC(BSD) — [stasel/WebRTC](https://github.com/stasel/WebRTC) 빌드
 - `public/vendor/qrcode.js`: Kazuhiko Arase, MIT
 - `public/vendor/jsQR.js`: cozmo, Apache-2.0 (`public/vendor/*.LICENSE.txt` 참고)
 - "QR Code"는 DENSO WAVE의 등록상표입니다.

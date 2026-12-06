@@ -389,6 +389,7 @@ async function main() {
       await page.click('#join-form button[type=submit]');
       await page.waitForSelector('#view-pick:not([hidden])');
       assert.match(await page.textContent('#pick-title'), /모니터가 기다리고 있어요$/);
+      assert.equal(await page.isVisible('#pick-app'), false, 'PC에는 아이폰 앱 버튼이 없어야 함');
       await page.click('#btn-pick');
     };
     await sendToMonitor(pc);
@@ -501,6 +502,10 @@ async function main() {
     await ip.fill('#join-link', url4);
     await ip.click('#join-form button[type=submit]');
     await ip.waitForSelector('#view-pick:not([hidden])');
+    // 아이폰에는 'Shareview 앱으로 보내기'(shareview://open#…)도 보인다 — 앱이면 다른 앱으로 가도 끊기지 않는다
+    assert.equal(await ip.isVisible('#btn-open-app'), true, '아이폰 고르기 화면에 앱으로 보내기 버튼');
+    const appHref = await ip.getAttribute('#btn-open-app', 'href');
+    assert.equal(appHref, `shareview://open#${url4.split('#')[1]}`, '앱 주소에 같은 방 정보가 들어가야 함');
     await ip.click('#btn-pick');
     await phone.waitForFunction(videoReady, null, { timeout: 20000 });
     assert.match(await ip.textContent('#send-tip'), /Shareview 화면이 떠 있는 동안만/, '아이폰에는 "다른 앱으로 가도 계속 보내져요"라고 하면 안 됨');

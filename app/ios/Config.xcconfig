@@ -1,0 +1,7 @@
+// Shareview 아이폰 앱 설정
+//
+// Xcode 에서 "Failed to register bundle identifier"(이미 쓰는 이름) 오류가 나면
+// 아래 SV_BUNDLE_ID 끝에 숫자 등을 붙여 나만의 이름으로 바꾸고(예: io.github.thdenfl-source.shareview2)
+// open-in-xcode.command 를 다시 실행하세요. App Group 이름도 함께 바뀝니다.
+SV_BUNDLE_ID = io.github.thdenfl-source.shareview
+SV_APP_GROUP = group.$(SV_BUNDLE_ID)

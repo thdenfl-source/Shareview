@@ -80,6 +80,9 @@ h3 { font-size: 15px; margin: 18px 0 8px; color: var(--muted); font-weight: 600;
 .btn.small { min-height: 32px; padding: 4px 10px; font-size: 13px; }
 .btn.large { padding: 14px 22px; font-size: 17px; margin: 18px 0 6px; width: 100%; }
 .btn:disabled { opacity: .5; cursor: not-allowed; }
+a.btn { display: inline-block; text-decoration: none; box-sizing: border-box; }
+.pick-app .btn.large { margin-top: 4px; }
+.pick-app p { margin: 0 0 8px; }
 
 input, select {
   font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line);
