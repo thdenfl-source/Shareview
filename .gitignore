@@ -1,0 +1,6 @@
+node_modules/
+certs/*.pem
+*.log
+.DS_Store
+Thumbs.db
+test-results/

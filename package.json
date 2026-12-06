@@ -1,0 +1,13 @@
+{
+  "name": "shareview",
+  "version": "0.1.0",
+  "description": "Shareview - QR로 기기끼리 화면 공유/보조 모니터 (WebRTC 프로토타입)",
+  "main": "server.js",
+  "private": true,
+  "license": "MIT",
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node tests/e2e.js"
+  }
+}

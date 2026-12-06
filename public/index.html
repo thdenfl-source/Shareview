@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b1d33">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Shareview · QR 화면 공유</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="style.css">
+  <script src="vendor/qrcode.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body data-view="home">
+
+  <header class="topbar">
+    <a class="brand" href="./" aria-label="Shareview 처음으로">
+      <img src="icon.svg" alt="" width="28" height="28">
+      <span>Shareview</span>
+    </a>
+    <span id="net-chip" class="chip" data-state="idle">준비 중</span>
+  </header>
+
+  <main>
+    <!-- ───────────── 처음 화면 ───────────── -->
+    <section id="view-home" class="view">
+      <div class="hero">
+        <h1>QR 한 번으로 화면을 잇다</h1>
+        <p class="lead">같은 Wi-Fi·핫스팟이면 <b>모바일 데이터 없이</b> 기기끼리 직접,
+          멀리 있으면 인터넷으로 연결돼요.</p>
+      </div>
+
+      <div class="actions">
+        <button id="btn-share" class="action" type="button">
+          <span class="action-icon" aria-hidden="true">📤</span>
+          <strong>내 화면 보내기</strong>
+          <span>이 기기 화면을 다른 기기에 보여줍니다</span>
+        </button>
+        <button id="btn-monitor" class="action" type="button">
+          <span class="action-icon" aria-hidden="true">🖥️</span>
+          <strong>이 기기를 모니터로</strong>
+          <span>QR을 띄우고, 다른 기기 화면을 여기서 받습니다</span>
+        </button>
+      </div>
+      <p id="share-note" class="note warn" hidden></p>
+
+      <div class="card join-card">
+        <h2>연결 코드가 있나요?</h2>
+        <form id="join-form" class="join-form" autocomplete="off">
+          <input id="join-code" name="code" inputmode="numeric" maxlength="7"
+                 placeholder="000 000" aria-label="6자리 연결 코드" autocomplete="one-time-code">
+          <button type="submit" class="btn primary">연결</button>
+        </form>
+        <button id="btn-scan" class="btn ghost" type="button">📷 카메라로 QR 스캔</button>
+        <p id="scan-note" class="note" hidden>이 기기에서는 Shareview 안에서 카메라를 쓸 수 없어요. <b>기본 카메라 앱</b>으로 QR을 찍어 주세요.</p>
+      </div>
+
+      <details id="panel-phone" class="card fold" hidden>
+        <summary>📱 휴대폰에서 이 페이지 열기</summary>
+        <p class="muted">휴대폰이 QR을 만들게 하려면(휴대폰을 모니터로 쓰기), 먼저 휴대폰에서 이 페이지를 열어야 해요. 휴대폰을 <b>같은 Wi-Fi/핫스팟</b>에 연결하고 카메라로 찍으세요.</p>
+        <div class="qr-wrap"><canvas id="lan-qr" class="qr"></canvas></div>
+        <p id="lan-url" class="url"></p>
+        <label class="lan-pick" hidden>네트워크 주소
+          <select class="lan-select"></select>
+        </label>
+      </details>
+
+      <details class="card fold">
+        <summary>📶 Wi-Fi 연결 QR 만들기</summary>
+        <p class="muted">핫스팟 이름과 암호를 QR로 만들면, 다른 기기는 카메라로 찍기만 해도 그 Wi-Fi에 붙어요.</p>
+        <form id="wifi-form" class="wifi-form" autocomplete="off">
+          <label>Wi-Fi 이름 (SSID)<input id="wifi-ssid" required maxlength="64"></label>
+          <label>암호<input id="wifi-pass" type="password" maxlength="63"></label>
+          <label>보안 방식
+            <select id="wifi-sec">
+              <option value="WPA">WPA/WPA2/WPA3</option>
+              <option value="nopass">암호 없음</option>
+            </select>
+          </label>
+          <button class="btn primary" type="submit">QR 만들기</button>
+        </form>
+        <div class="qr-wrap" id="wifi-qr-wrap" hidden><canvas id="wifi-qr" class="qr"></canvas></div>
+      </details>
+
+      <details class="card fold">
+        <summary>❓ 데이터를 쓰지 않고 연결하는 방법</summary>
+        <ul class="guide">
+          <li><b>같은 공유기 Wi-Fi</b>: 두 기기를 같은 Wi-Fi에 연결하세요. 영상은 공유기 안에서만 오갑니다.</li>
+          <li><b>PC를 핫스팟으로</b>: PC의 모바일 핫스팟을 켜고 휴대폰을 연결하세요. 휴대폰 데이터는 쓰지 않아요.</li>
+          <li><b>휴대폰을 핫스팟으로</b>: PC를 휴대폰 핫스팟에 연결해도 화면 영상은 두 기기 사이에서만 오가요.
+            단, 그동안 PC의 <u>다른 인터넷 사용</u>(업데이트 등)은 휴대폰 데이터를 씁니다.</li>
+          <li>연결되면 화면에 <span class="route-badge" data-kind="local">로컬 직접</span>
+            <span class="route-badge" data-kind="p2p">인터넷 P2P</span>
+            <span class="route-badge" data-kind="relay">중계 서버</span> 중 하나가 표시돼요. <b>로컬 직접</b>이면 모바일 데이터를 쓰지 않습니다.</li>
+        </ul>
+      </details>
+    </section>
+
+    <!-- ───────────── 화면 보내는 중 ───────────── -->
+    <section id="view-send" class="view" hidden>
+      <div class="send-grid">
+        <div id="send-qr-card" class="card qr-card" hidden>
+          <h2>받을 기기에서 QR을 찍으세요</h2>
+          <div class="qr-wrap"><canvas id="send-qr" class="qr"></canvas></div>
+          <p class="code-line">또는 코드 <span id="send-code" class="code">------</span></p>
+          <p id="send-url" class="url"></p>
+          <label class="lan-pick" hidden>휴대폰과 같은 네트워크 주소
+            <select class="lan-select"></select>
+          </label>
+          <p id="send-qr-warn" class="note warn" hidden></p>
+        </div>
+
+        <div class="card send-main">
+          <div class="send-head">
+            <h2 id="send-title">화면을 보내는 중</h2>
+            <button id="btn-send-stop" class="btn danger" type="button">공유 끝내기</button>
+          </div>
+          <video id="preview" class="preview" autoplay muted playsinline></video>
+          <p id="send-ended" class="note warn" hidden>
+            화면 공유가 멈췄어요. <button id="btn-repick" class="btn small" type="button">다시 선택</button>
+          </p>
+          <div class="controls">
+            <button id="btn-change" class="btn" type="button">🔄 화면 바꾸기</button>
+            <label class="quality">화질
+              <select id="quality">
+                <option value="auto">자동 (연결 경로에 맞춤)</option>
+                <option value="sharp">선명하게 (문서·지도)</option>
+                <option value="smooth">부드럽게 (영상)</option>
+                <option value="saver">데이터 절약</option>
+              </select>
+            </label>
+          </div>
+          <h3>받는 기기 <span id="viewer-count" class="count">0</span></h3>
+          <ul id="viewers" class="viewers">
+            <li class="empty">아직 연결된 기기가 없어요</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- ───────────── 모니터(받는 중) ───────────── -->
+    <section id="view-recv" class="view stage-view" hidden>
+      <div id="stage" class="stage">
+        <video id="remote" autoplay muted playsinline></video>
+
+        <div id="wait-host" class="wait" hidden>
+          <h2>보낼 기기에서 이 QR을 찍거나 코드를 입력하세요</h2>
+          <div class="qr-wrap big"><canvas id="recv-qr" class="qr"></canvas></div>
+          <p class="code-line">코드 <span id="recv-code" class="code">------</span></p>
+          <p class="muted small">PC라면: Shareview 페이지 → <b>코드 입력</b> 또는 <b>카메라로 QR 스캔</b></p>
+          <p id="recv-url" class="url"></p>
+          <button class="btn ghost js-leave" type="button">취소</button>
+        </div>
+
+        <div id="wait-guest" class="wait" hidden>
+          <div class="spinner" aria-hidden="true"></div>
+          <h2 id="wait-guest-text">화면을 기다리는 중…</h2>
+          <button class="btn ghost js-leave" type="button">취소</button>
+        </div>
+
+        <div id="hud" class="hud" hidden>
+          <div class="hud-bar">
+            <span id="hud-route" class="route-badge" data-kind="">확인 중</span>
+            <span class="spacer"></span>
+            <button id="btn-sound" class="hud-btn" type="button" hidden title="소리 켜기">🔇</button>
+            <button id="btn-fit" class="hud-btn" type="button" title="화면 맞춤 바꾸기">⤢</button>
+            <button id="btn-info" class="hud-btn" type="button" title="연결 정보">ⓘ</button>
+            <button id="btn-full" class="hud-btn" type="button" title="전체 화면">⛶</button>
+            <button class="hud-btn js-leave" type="button" title="종료">✕</button>
+          </div>
+          <dl id="hud-info" class="hud-info" hidden></dl>
+        </div>
+      </div>
+    </section>
+
+    <!-- ───────────── 보낼 화면 고르기(모니터에 합류) ───────────── -->
+    <section id="view-pick" class="view" hidden>
+      <div class="card center">
+        <div class="big-icon" aria-hidden="true">🖥️</div>
+        <h2 id="pick-title">모니터가 기다리고 있어요</h2>
+        <p class="muted">보낼 화면(전체 화면·창·탭)을 고르면 바로 연결됩니다.<br>
+          확장 모니터로 쓰려면 <b>가상 모니터</b>를 골라 주세요. (사용 설명서 참고)</p>
+        <button id="btn-pick" class="btn primary large" type="button">공유할 화면 선택</button>
+        <button class="btn ghost js-cancel" type="button">취소</button>
+      </div>
+    </section>
+
+    <!-- ───────────── QR 스캔 ───────────── -->
+    <section id="view-scan" class="view" hidden>
+      <div class="scan-box">
+        <video id="scan-video" autoplay muted playsinline></video>
+        <div class="scan-frame" aria-hidden="true"></div>
+      </div>
+      <p class="muted center-text">상대 기기에 떠 있는 QR을 네모 안에 맞춰 주세요</p>
+      <div class="center-text"><button id="btn-scan-cancel" class="btn ghost" type="button">취소</button></div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

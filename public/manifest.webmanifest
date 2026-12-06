@@ -1,0 +1,14 @@
+{
+  "name": "Shareview · QR 화면 공유",
+  "short_name": "Shareview",
+  "description": "QR 한 번으로 기기끼리 화면을 공유하고 보조 모니터로 사용",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0b1d33",
+  "theme_color": "#0b1d33",
+  "lang": "ko",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
