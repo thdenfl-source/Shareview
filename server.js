@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 'use strict';
 /**
- * Shareview — 정적 파일 + 시그널링 서버
+ * Shareview — 오프라인 모드 서버 (정적 파일 + 내장 중계)
+ *
+ * 평소에는 이 서버가 필요 없습니다. GitHub Pages 주소를 열면 연결 정보가 인터넷의 공개 중계(암호화)로 오갑니다.
+ * 이 서버는 인터넷이 아예 없는 곳(PC 핫스팟 등)에서 쓰는 '오프라인 모드'입니다.
  *
  * - 외부 라이브러리 없음: Node.js 18 이상만 있으면 `node server.js` 로 실행됩니다.
- * - 이 서버는 "연결 정보(SDP/ICE)"만 중계합니다. 실제 화면 영상은 WebRTC로
- *   기기와 기기 사이에 직접(P2P) 흐르며, 같은 Wi-Fi/핫스팟이면 인터넷을 거치지 않습니다.
+ * - /mqtt : 아주 작은 MQTT 중계(WebSocket). 연결 정보(SDP/ICE)만 오가고, 화면 영상은 WebRTC로
+ *   기기와 기기 사이에 직접 흐릅니다.
  *
  * 환경 변수(선택)
  *   PORT=8080                 포트
@@ -16,6 +19,7 @@
  *   TURN_USERNAME / TURN_CREDENTIAL
  *   HTTPS_KEY / HTTPS_CERT    인증서 경로 (또는 ./certs/key.pem, ./certs/cert.pem 이 있으면 HTTPS)
  *   MAX_RECEIVERS=8           화면 하나를 동시에 볼 수 있는 최대 기기 수
+ *   ALLOW_ORIGINS=http://a,…  /mqtt 에 붙어도 되는 다른 사이트 주소 (기본: 이 서버 주소만)
  */
 
 const http = require('http');
@@ -29,11 +33,7 @@ const PORT = Number(process.env.PORT) || 8080;
 const HOST = process.env.HOST || '0.0.0.0';
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const MAX_RECEIVERS = Number(process.env.MAX_RECEIVERS) || 8;
-const ROOM_TTL_MS = 12 * 60 * 60 * 1000; // 방 최대 유지 시간
-const CODE_TTL_MS = 10 * 60 * 1000; // 6자리 코드 유효 시간 (화면에 띄워 둔 동안 자동 갱신)
-const PEER_GRACE_MS = 20 * 1000; // 이벤트 연결이 끊긴 뒤 재접속을 기다리는 시간
-const MAX_BODY = 256 * 1024;
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 
 // ───────────────────────── ICE / 네트워크 정보 ─────────────────────────
 
@@ -68,171 +68,254 @@ function lanAddresses() {
   return out.sort((a, b) => score(a) - score(b));
 }
 
-// ───────────────────────── 방 / 참가자 상태 (메모리) ─────────────────────────
+// ───────────────────────── 내장 중계 (WebSocket 위 MQTT 3.1.1, QoS 0) ─────────────────────────
+//
+// 브라우저(relay.js)는 인터넷의 공개 MQTT 중계 대신 이 PC의 /mqtt 로 붙는다.
+// 방 하나 = 토픽 하나. 받은 글을 같은 토픽 구독자 모두에게 그대로 넘길 뿐, 글 내용은 보지 않는다.
 
-/** @type {Map<string, any>} */ const rooms = new Map(); // roomId → room
-/** @type {Map<string, string>} */ const codes = new Map(); // 6자리 코드 → roomId
-/** @type {Map<string, string>} */ const secrets = new Map(); // QR 비밀값 → roomId
-/** @type {Map<string, any>} */ const peers = new Map(); // peerId → peer
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const MAX_PACKET = 256 * 1024; // MQTT 패킷 하나의 최대 크기
+const MAX_FRAME = 512 * 1024; // WebSocket 메시지 하나의 최대 크기
+const MAX_CLIENTS = 200;
+const MAX_SUBS = 8; // 클라이언트 하나가 구독할 수 있는 토픽 수
+const IDLE_MS = 150_000; // 이만큼 아무 글도 없으면 끊는다 (브라우저는 30초마다 PING)
+const TOPIC_RE = /^shareview\/v1\/[A-Za-z0-9_-]{8,40}$/;
+const ALLOW_ORIGINS = (process.env.ALLOW_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean);
 
-const rid = (bytes = 16) => crypto.randomBytes(bytes).toString('base64url');
-const safeEqual = (a, b) => {
-  const x = Buffer.from(String(a));
-  const y = Buffer.from(String(b));
-  return x.length === y.length && crypto.timingSafeEqual(x, y);
+/** @type {Set<any>} */ const clients = new Set();
+/** @type {Map<string, Set<any>>} */ const topics = new Map(); // 토픽 → 구독한 클라이언트들
+
+const mqttStr = (str) => {
+  const b = Buffer.from(str, 'utf8');
+  return Buffer.concat([Buffer.from([b.length >> 8, b.length & 255]), b]);
 };
+const mqttLen = (n) => {
+  const out = [];
+  do {
+    let d = n % 128;
+    n = Math.floor(n / 128);
+    if (n > 0) d |= 128;
+    out.push(d);
+  } while (n > 0);
+  return Buffer.from(out);
+};
+const mqttPkt = (type, body) => Buffer.concat([Buffer.from([type]), mqttLen(body.length), body]);
 
-function newCode() {
-  for (let i = 0; i < 100; i++) {
-    const c = String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
-    if (!codes.has(c)) return c;
+function wsSend(c, payload) {
+  if (c.closed) return;
+  const n = payload.length;
+  const head = n < 126 ? Buffer.from([0x82, n])
+    : n < 65536 ? Buffer.from([0x82, 126, n >> 8, n & 255])
+      : Buffer.from([0x82, 127, 0, 0, 0, 0, (n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255]);
+  c.socket.write(Buffer.concat([head, payload]));
+}
+
+function wsClose(c, code = 1000) {
+  if (c.closed) return;
+  try { c.socket.write(Buffer.from([0x88, 2, code >> 8, code & 255])); } catch { /* 이미 끊김 */ }
+  c.closed = true;
+  c.socket.end();
+  setTimeout(() => c.socket.destroy(), 1000).unref();
+}
+
+function dropClient(c) {
+  clients.delete(c);
+  clearTimeout(c.idle);
+  for (const t of c.subs) {
+    const set = topics.get(t);
+    if (!set) continue;
+    set.delete(c);
+    if (!set.size) topics.delete(t);
   }
-  throw new Error('사용 가능한 코드가 없습니다');
+  c.subs.clear();
 }
 
-function issueCode(room) {
-  if (room.code) codes.delete(room.code);
-  room.code = newCode();
-  room.codeExpires = Date.now() + CODE_TTL_MS;
-  codes.set(room.code, room.id);
-}
-
-function cleanLabel(s) {
-  return String(s || '').replace(/[\u0000-\u001f<>]/g, '').slice(0, 40) || '이름 없는 기기';
-}
-
-function createPeer(room, role, isHost, label, ip) {
-  const peer = {
-    id: rid(9),
-    token: rid(18),
-    roomId: room.id,
-    role, // 'send' | 'recv'
-    isHost,
-    label: cleanLabel(label),
-    ip,
-    res: null,
-    queue: [],
-    graceTimer: null,
+function onMqttPacket(c, first, body) {
+  const type = first & 0xf0;
+  if (!c.connected && type !== 0x10) return wsClose(c, 1002);
+  const u16 = (i) => (body[i] << 8) | body[i + 1];
+  const readStr = (i) => {
+    if (i + 2 > body.length) return null;
+    const n = u16(i);
+    if (i + 2 + n > body.length) return null;
+    return { s: body.subarray(i + 2, i + 2 + n).toString('utf8'), next: i + 2 + n };
   };
-  peers.set(peer.id, peer);
-  room.peers.add(peer.id);
-  // 이벤트 스트림에 한 번도 붙지 않으면 정리
-  peer.graceTimer = setTimeout(() => removePeer(peer, 'never-connected'), PEER_GRACE_MS * 2);
-  return peer;
-}
-
-const publicPeer = (p) => ({ peerId: p.id, role: p.role, isHost: p.isHost, label: p.label });
-
-function send(peer, msg) {
-  if (peer.res) {
-    peer.res.write(`data: ${JSON.stringify(msg)}\n\n`);
-  } else {
-    peer.queue.push(msg);
-    if (peer.queue.length > 300) peer.queue.shift();
-  }
-}
-
-function broadcast(room, msg, exceptId) {
-  for (const id of room.peers) {
-    if (id === exceptId) continue;
-    const p = peers.get(id);
-    if (p) send(p, msg);
-  }
-}
-
-function removePeer(peer, reason) {
-  if (!peers.has(peer.id)) return;
-  clearTimeout(peer.graceTimer);
-  peers.delete(peer.id);
-  const room = rooms.get(peer.roomId);
-  if (peer.res) {
-    try { peer.res.end(); } catch { /* 이미 닫힘 */ }
-    peer.res = null;
-  }
-  if (!room) return;
-  room.peers.delete(peer.id);
-  if (peer.isHost) {
-    closeRoom(room, reason === 'leave' ? 'host-left' : 'host-lost');
-  } else {
-    broadcast(room, { type: 'peer-left', peerId: peer.id, reason });
-  }
-}
-
-function closeRoom(room, reason) {
-  if (!rooms.has(room.id)) return;
-  rooms.delete(room.id);
-  codes.delete(room.code);
-  secrets.delete(room.secret);
-  for (const id of room.peers) {
-    const p = peers.get(id);
-    if (!p) continue;
-    clearTimeout(p.graceTimer);
-    if (p.res) {
-      p.res.write(`data: ${JSON.stringify({ type: 'room-closed', reason })}\n\n`);
-      try { p.res.end(); } catch { /* 무시 */ }
+  switch (type) {
+    case 0x10: // CONNECT
+      if (c.connected) return wsClose(c, 1002);
+      c.connected = true;
+      return wsSend(c, Buffer.from([0x20, 2, 0, 0])); // CONNACK: 받아들임
+    case 0x80: { // SUBSCRIBE
+      const pid = u16(0);
+      const granted = [];
+      for (let i = 2; i < body.length;) {
+        const t = readStr(i);
+        if (!t || t.next >= body.length) return wsClose(c, 1002);
+        i = t.next + 1; // 요청한 QoS 바이트는 무시하고 0으로 준다
+        if (TOPIC_RE.test(t.s) && (c.subs.has(t.s) || c.subs.size < MAX_SUBS)) {
+          c.subs.add(t.s);
+          if (!topics.has(t.s)) topics.set(t.s, new Set());
+          topics.get(t.s).add(c);
+          granted.push(0);
+        } else {
+          granted.push(0x80); // 거절
+        }
+      }
+      return wsSend(c, mqttPkt(0x90, Buffer.from([pid >> 8, pid & 255, ...granted])));
     }
-    peers.delete(id);
+    case 0xa0: { // UNSUBSCRIBE
+      const pid = u16(0);
+      for (let i = 2; i < body.length;) {
+        const t = readStr(i);
+        if (!t) return wsClose(c, 1002);
+        i = t.next;
+        c.subs.delete(t.s);
+        const set = topics.get(t.s);
+        if (set) { set.delete(c); if (!set.size) topics.delete(t.s); }
+      }
+      return wsSend(c, Buffer.from([0xb0, 2, pid >> 8, pid & 255]));
+    }
+    case 0x30: { // PUBLISH
+      const qos = (first >> 1) & 3;
+      const t = readStr(0);
+      if (!t || qos === 3) return wsClose(c, 1002);
+      let i = t.next;
+      if (qos > 0) {
+        const pid = u16(i);
+        i += 2;
+        if (qos === 1) wsSend(c, Buffer.from([0x40, 2, pid >> 8, pid & 255])); // PUBACK
+        else return wsClose(c, 1002); // QoS 2 는 쓰지 않는다
+      }
+      if (!TOPIC_RE.test(t.s)) return undefined;
+      const set = topics.get(t.s);
+      if (!set) return undefined;
+      const out = wsSendable(mqttPkt(0x30, Buffer.concat([mqttStr(t.s), body.subarray(i)])));
+      for (const sub of set) out(sub); // 보낸 기기에도 돌려준다(공개 중계와 같게) — relay.js 가 자기 글은 거른다
+      return undefined;
+    }
+    case 0xc0: // PINGREQ
+      return wsSend(c, Buffer.from([0xd0, 0]));
+    case 0xe0: // DISCONNECT
+      return wsClose(c);
+    default:
+      return undefined; // PUBACK 등 — 무시
   }
 }
 
-function findRoom({ secret, code }) {
-  let roomId;
-  if (secret) roomId = secrets.get(String(secret));
-  else if (code) {
-    roomId = codes.get(String(code).replace(/\D/g, ''));
-    const r = roomId && rooms.get(roomId);
-    if (r && r.codeExpires < Date.now()) return null;
+const wsSendable = (payload) => (c) => wsSend(c, payload);
+
+/** WebSocket 메시지(이진) → MQTT 패킷들. 한 패킷이 여러 메시지에 걸쳐 올 수도 있다 */
+function onWsBinary(c, data) {
+  c.mbuf = c.mbuf.length ? Buffer.concat([c.mbuf, data]) : data;
+  let i = 0;
+  const b = c.mbuf;
+  while (i + 2 <= b.length && !c.closed) {
+    let n = 0;
+    let mul = 1;
+    let j = i + 1;
+    let d;
+    do {
+      if (j >= b.length || j - i > 4) { if (j - i > 4) wsClose(c, 1002); c.mbuf = b.subarray(i); return; }
+      d = b[j++];
+      n += (d & 127) * mul;
+      mul *= 128;
+    } while (d & 128);
+    if (n > MAX_PACKET) return wsClose(c, 1009);
+    if (j + n > b.length) break;
+    onMqttPacket(c, b[i], b.subarray(j, j + n));
+    i = j + n;
   }
-  return roomId ? rooms.get(roomId) || null : null;
+  c.mbuf = b.subarray(i);
+  if (c.mbuf.length > MAX_PACKET + 8) wsClose(c, 1009);
 }
 
-function roomCapacity(room) {
-  const guests = [...room.peers].map((id) => peers.get(id)).filter((p) => p && !p.isHost);
-  const limit = room.hostRole === 'send' ? MAX_RECEIVERS : 1;
-  return { guests: guests.length, limit, full: guests.length >= limit };
+/** WebSocket 바이트 → 프레임들 */
+function onWsData(c, chunk) {
+  c.buf = c.buf.length ? Buffer.concat([c.buf, chunk]) : chunk;
+  for (;;) {
+    const b = c.buf;
+    if (b.length < 2) return;
+    const fin = b[0] & 0x80;
+    const op = b[0] & 0x0f;
+    const masked = b[1] & 0x80;
+    let len = b[1] & 0x7f;
+    let i = 2;
+    if (len === 126) {
+      if (b.length < 4) return;
+      len = b.readUInt16BE(2);
+      i = 4;
+    } else if (len === 127) {
+      if (b.length < 10) return;
+      if (b.readUInt32BE(2) !== 0) return wsClose(c, 1009);
+      len = b.readUInt32BE(6);
+      i = 10;
+    }
+    if (!masked) return wsClose(c, 1002); // 브라우저가 보내는 프레임은 반드시 가려져(masked) 있다
+    if (len > MAX_FRAME) return wsClose(c, 1009);
+    if (b.length < i + 4 + len) return;
+    const mask = b.subarray(i, i + 4);
+    const payload = Buffer.from(b.subarray(i + 4, i + 4 + len));
+    for (let k = 0; k < payload.length; k++) payload[k] ^= mask[k & 3];
+    c.buf = b.subarray(i + 4 + len);
+    clearTimeout(c.idle);
+    c.idle = setTimeout(() => wsClose(c, 1001), IDLE_MS);
+
+    if (op === 0x8) return wsClose(c); // 닫기
+    if (op === 0x9) { // ping → pong
+      if (!c.closed) c.socket.write(Buffer.concat([Buffer.from([0x8a, payload.length]), payload.subarray(0, 125)]));
+      continue;
+    }
+    if (op === 0xa) continue; // pong
+    if (op === 0x2 || (op === 0x0 && c.frag)) {
+      c.frag = c.frag ? Buffer.concat([c.frag, payload]) : payload;
+      if (c.frag.length > MAX_FRAME) return wsClose(c, 1009);
+      if (fin) {
+        const msg = c.frag;
+        c.frag = null;
+        onWsBinary(c, msg);
+        if (c.closed) return;
+      }
+      continue;
+    }
+    return wsClose(c, 1003); // 글(text) 프레임 등은 받지 않는다
+  }
 }
 
-function authPeer(body) {
-  const peer = peers.get(String(body.peer || ''));
-  if (!peer || !safeEqual(peer.token, body.token || '')) return null;
-  return peer;
+function originAllowed(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true; // 브라우저가 아닌 도구
+  if (ALLOW_ORIGINS.includes(origin)) return true;
+  try {
+    return new URL(origin).host === String(req.headers.host || '');
+  } catch {
+    return false;
+  }
 }
 
-// 오래된 방 정리
-setInterval(() => {
-  const now = Date.now();
-  for (const room of rooms.values()) {
-    if (now - room.created > ROOM_TTL_MS) closeRoom(room, 'expired');
-  }
-}, 60_000).unref();
-
-// ───────────────────────── 간단한 요청 제한 (코드 무차별 대입 방지) ─────────────────────────
-
-const buckets = new Map();
-function rateLimited(ip, key, limit, windowMs) {
-  const k = `${key}:${ip}`;
-  const now = Date.now();
-  let b = buckets.get(k);
-  if (!b || b.reset < now) {
-    b = { count: 0, reset: now + windowMs };
-    buckets.set(k, b);
-  }
-  b.count += 1;
-  return b.count > limit;
-}
-setInterval(() => {
-  const now = Date.now();
-  for (const [k, b] of buckets) if (b.reset < now) buckets.delete(k);
-}, 60_000).unref();
-
-function clientIp(req) {
-  const sock = req.socket.remoteAddress || '';
-  // 같은 PC의 터널/리버스 프록시(cloudflared 등)를 거친 경우에만 전달 헤더를 신뢰
-  if (/^(::1|127\.|::ffff:127\.)/.test(sock)) {
-    const fwd = req.headers['cf-connecting-ip'] || String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-    if (fwd) return fwd;
-  }
-  return sock;
+function onUpgrade(req, socket) {
+  const reject = (code, text) => {
+    socket.end(`HTTP/1.1 ${code} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  };
+  let pathname;
+  try { pathname = new URL(req.url, 'http://x').pathname; } catch { return reject(400, 'Bad Request'); }
+  const key = req.headers['sec-websocket-key'];
+  if (pathname !== '/mqtt' || String(req.headers.upgrade || '').toLowerCase() !== 'websocket' || !key) return reject(404, 'Not Found');
+  if (!originAllowed(req)) return reject(403, 'Forbidden');
+  if (clients.size >= MAX_CLIENTS) return reject(503, 'Service Unavailable');
+  const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
+  const protos = String(req.headers['sec-websocket-protocol'] || '').split(',').map((s) => s.trim());
+  socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+    `Sec-WebSocket-Accept: ${accept}\r\n${protos.includes('mqtt') ? 'Sec-WebSocket-Protocol: mqtt\r\n' : ''}\r\n`);
+  socket.setNoDelay(true);
+  socket.setTimeout(0);
+  const c = { socket, buf: Buffer.alloc(0), mbuf: Buffer.alloc(0), frag: null, subs: new Set(), connected: false, closed: false, idle: 0 };
+  c.idle = setTimeout(() => wsClose(c, 1001), IDLE_MS);
+  clients.add(c);
+  socket.on('data', (chunk) => {
+    try { onWsData(c, chunk); } catch (err) { console.error(err); wsClose(c, 1011); }
+  });
+  socket.on('close', () => { c.closed = true; dropClient(c); });
+  socket.on('error', () => { c.closed = true; dropClient(c); });
 }
 
 // ───────────────────────── HTTP 유틸 ─────────────────────────
@@ -241,40 +324,23 @@ const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
   'X-Frame-Options': 'DENY',
-  'Content-Security-Policy':
-    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; " +
-    "media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
 };
+
+/** connect-src 에 이 서버의 ws:// 주소를 적어 둔다 ('self' 만으로는 ws 를 허용하지 않는 브라우저가 있다) */
+function headersFor(req) {
+  const host = String(req.headers.host || '');
+  const ws = /^[A-Za-z0-9.:[\]-]{1,100}$/.test(host) ? ` ws://${host} wss://${host}` : '';
+  return {
+    ...SECURITY_HEADERS,
+    'Content-Security-Policy':
+      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; " +
+      `media-src 'self' blob:; connect-src 'self'${ws}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`,
+  };
+}
 
 function json(res, status, obj) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
   res.end(JSON.stringify(obj));
-}
-
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks = [];
-    req.on('data', (c) => {
-      size += c.length;
-      if (size > MAX_BODY) {
-        reject(Object.assign(new Error('요청이 너무 큽니다'), { status: 413 }));
-        req.destroy();
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on('end', () => {
-      const text = Buffer.concat(chunks).toString('utf8');
-      if (!text) return resolve({});
-      try {
-        resolve(JSON.parse(text)); // sendBeacon 은 text/plain 으로 오므로 Content-Type 과 무관하게 파싱
-      } catch {
-        reject(Object.assign(new Error('잘못된 JSON'), { status: 400 }));
-      }
-    });
-    req.on('error', reject);
-  });
 }
 
 const MIME = {
@@ -306,7 +372,7 @@ function serveStatic(req, res, pathname) {
       'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
       'Content-Length': st.size,
       'Cache-Control': 'no-cache',
-      ...SECURITY_HEADERS,
+      ...headersFor(req),
     });
     if (req.method === 'HEAD') return res.end();
     fs.createReadStream(file).pipe(res);
@@ -317,14 +383,12 @@ function serveStatic(req, res, pathname) {
 
 let scheme = 'http';
 
-async function handleApi(req, res, url) {
-  const ip = clientIp(req);
-  const route = `${req.method} ${url.pathname}`;
-
-  if (route === 'GET /api/config') {
+function handleApi(req, res, url) {
+  if (req.method === 'GET' && url.pathname === '/api/config') {
     const hostName = String(req.headers.host || '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
     const isLocalHost = ['localhost', '127.0.0.1', '::1'].includes(hostName);
     return json(res, 200, {
+      local: true, // 이 서버로 연 페이지는 오프라인 모드 — 연결 정보를 /mqtt 로 주고받는다
       version: VERSION,
       iceServers: iceServers(),
       maxReceivers: MAX_RECEIVERS,
@@ -332,112 +396,6 @@ async function handleApi(req, res, url) {
       lanUrls: isLocalHost ? lanAddresses().map((a) => ({ name: a.name, url: `${scheme}://${a.address}:${PORT}` })) : [],
     });
   }
-
-  if (route === 'GET /api/events') {
-    const peer = authPeer({ peer: url.searchParams.get('peer'), token: url.searchParams.get('token') });
-    if (!peer) return json(res, 401, { error: '세션이 만료되었습니다' });
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no',
-      ...SECURITY_HEADERS,
-    });
-    res.write('retry: 2000\n\n');
-    if (peer.res && peer.res !== res) {
-      try { peer.res.end(); } catch { /* 무시 */ }
-    }
-    peer.res = res;
-    clearTimeout(peer.graceTimer);
-    const pending = peer.queue.splice(0);
-    for (const m of pending) send(peer, m);
-    const ping = setInterval(() => res.write(': ping\n\n'), 15_000);
-    req.on('close', () => {
-      clearInterval(ping);
-      if (peer.res === res) {
-        peer.res = null;
-        clearTimeout(peer.graceTimer);
-        peer.graceTimer = setTimeout(() => removePeer(peer, 'timeout'), PEER_GRACE_MS);
-      }
-    });
-    return;
-  }
-
-  if (req.method !== 'POST') return json(res, 404, { error: 'not found' });
-  const body = await readBody(req);
-
-  if (url.pathname === '/api/rooms') {
-    if (rateLimited(ip, 'create', 30, 60_000)) return json(res, 429, { error: '잠시 후 다시 시도해 주세요' });
-    const hostRole = body.role === 'recv' ? 'recv' : 'send';
-    const room = { id: rid(9), secret: rid(18), code: null, codeExpires: 0, hostRole, created: Date.now(), peers: new Set() };
-    issueCode(room);
-    rooms.set(room.id, room);
-    secrets.set(room.secret, room.id);
-    const host = createPeer(room, hostRole, true, body.label, ip);
-    room.hostPeerId = host.id;
-    return json(res, 200, {
-      roomId: room.id,
-      secret: room.secret,
-      code: room.code,
-      codeExpiresAt: room.codeExpires,
-      peerId: host.id,
-      token: host.token,
-      role: hostRole,
-      hostRole,
-    });
-  }
-
-  if (url.pathname === '/api/lookup' || url.pathname === '/api/join') {
-    const byCode = !body.secret && body.code;
-    if (byCode && rateLimited(ip, 'code', 30, 5 * 60_000)) {
-      return json(res, 429, { error: '코드 입력 시도가 너무 많습니다. 몇 분 뒤 다시 시도해 주세요' });
-    }
-    const room = findRoom(body);
-    if (!room) return json(res, 404, { error: byCode ? '코드가 맞지 않거나 만료되었습니다' : '연결이 만료되었습니다. QR을 다시 만들어 주세요' });
-    const cap = roomCapacity(room);
-    const guestRole = room.hostRole === 'send' ? 'recv' : 'send';
-    const host = peers.get(room.hostPeerId);
-    if (url.pathname === '/api/lookup') {
-      return json(res, 200, { hostRole: room.hostRole, guestRole, hostLabel: host ? host.label : '', ...cap });
-    }
-    if (cap.full) {
-      return json(res, 409, { error: room.hostRole === 'recv' ? '이 모니터는 이미 다른 화면을 받고 있습니다' : `최대 ${cap.limit}대까지 볼 수 있습니다` });
-    }
-    const guest = createPeer(room, guestRole, false, body.label, ip);
-    const others = [...room.peers].filter((id) => id !== guest.id).map((id) => peers.get(id)).filter(Boolean);
-    broadcast(room, { type: 'peer-joined', peer: publicPeer(guest) }, guest.id);
-    return json(res, 200, {
-      roomId: room.id,
-      peerId: guest.id,
-      token: guest.token,
-      role: guestRole,
-      hostRole: room.hostRole,
-      peers: others.map(publicPeer),
-    });
-  }
-
-  const peer = authPeer(body);
-  if (!peer) return json(res, 401, { error: '세션이 만료되었습니다' });
-  const room = rooms.get(peer.roomId);
-
-  if (url.pathname === '/api/signal') {
-    const target = peers.get(String(body.to || ''));
-    if (!room || !target || target.roomId !== room.id) return json(res, 404, { error: '상대 기기를 찾을 수 없습니다' });
-    send(target, { type: 'signal', from: peer.id, data: body.data });
-    return json(res, 200, { ok: true });
-  }
-
-  if (url.pathname === '/api/code/refresh') {
-    if (!room || !peer.isHost) return json(res, 403, { error: '권한이 없습니다' });
-    issueCode(room);
-    return json(res, 200, { code: room.code, codeExpiresAt: room.codeExpires });
-  }
-
-  if (url.pathname === '/api/leave') {
-    removePeer(peer, 'leave');
-    return json(res, 200, { ok: true });
-  }
-
   return json(res, 404, { error: 'not found' });
 }
 
@@ -450,7 +408,7 @@ async function onRequest(req, res) {
     return res.end();
   }
   try {
-    if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
+    if (url.pathname.startsWith('/api/')) return handleApi(req, res, url);
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.writeHead(405, SECURITY_HEADERS);
       return res.end();
@@ -503,7 +461,7 @@ const tls = loadTls();
 scheme = tls ? 'https' : 'http';
 const server = tls ? https.createServer(tls, onRequest) : http.createServer(onRequest);
 server.keepAliveTimeout = 65_000;
-server.requestTimeout = 0; // SSE 연결이 끊기지 않게
+server.on('upgrade', onUpgrade);
 
 server.on('error', (err) => {
   if (err.code === 'EADDRINUSE') {
@@ -516,7 +474,8 @@ server.on('error', (err) => {
 
 server.listen(PORT, HOST, () => {
   const lans = lanAddresses();
-  console.log('\n  ■ Shareview 서버가 켜졌습니다 (v' + VERSION + ')\n');
+  console.log('\n  ■ Shareview 오프라인 모드가 켜졌습니다 (v' + VERSION + ')\n');
+  console.log('  (인터넷이 있으면 이 서버 없이 GitHub Pages 주소로 써도 됩니다)\n');
   console.log(`  이 PC에서 열기  : ${scheme}://localhost:${PORT}`);
   for (const a of lans) console.log(`  휴대폰에서 열기 : ${scheme}://${a.address}:${PORT}   (${a.name})`);
   if (!lans.length) console.log('  (네트워크 연결이 없습니다. Wi-Fi 또는 핫스팟에 연결해 주세요)');

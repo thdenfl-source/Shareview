@@ -14,10 +14,12 @@ jobs:
         with:
           node-version: 22
       - name: 문법 검사
-        run: node --check server.js && node --check public/app.js && node --check tests/e2e.js
+        run: node --check server.js && node --check public/app.js && node --check public/relay.js && node --check tests/e2e.js
       - name: Playwright 설치
         run: npm install --no-save playwright && npx playwright install --with-deps chromium
-      - name: 두 기기 연결 테스트 (기본 모드)
+      - name: 두 기기 연결 테스트 (정적 사이트 모드 — GitHub Pages 처럼 서버 없이)
+        run: node tests/e2e.js --static
+      - name: 두 기기 연결 테스트 (오프라인 모드)
         run: node tests/e2e.js
-      - name: 두 기기 연결 테스트 (완전 로컬 모드)
+      - name: 두 기기 연결 테스트 (오프라인 + 완전 로컬 모드)
         run: node tests/e2e.js --local

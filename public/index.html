@@ -11,6 +11,7 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="stylesheet" href="style.css">
   <script src="vendor/qrcode.js" defer></script>
+  <script src="relay.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body data-view="home">
@@ -28,8 +29,8 @@
     <section id="view-home" class="view">
       <div class="hero">
         <h1>QR 한 번으로 화면을 잇다</h1>
-        <p class="lead">같은 Wi-Fi·핫스팟이면 <b>모바일 데이터 없이</b> 기기끼리 직접,
-          멀리 있으면 인터넷으로 연결돼요.</p>
+        <p class="lead">설치 없이, 버튼 한 번 → QR → 상대 기기 카메라로 찍으면 끝.
+          같은 Wi-Fi·핫스팟이면 영상은 <b>모바일 데이터 없이</b> 기기끼리 직접 오가요.</p>
       </div>
 
       <div class="actions">
@@ -47,13 +48,13 @@
       <p id="share-note" class="note warn" hidden></p>
 
       <div class="card join-card">
-        <h2>연결 코드가 있나요?</h2>
+        <h2>상대 기기에 QR이 떠 있나요?</h2>
+        <button id="btn-scan" class="btn primary" type="button">📷 카메라로 QR 스캔</button>
         <form id="join-form" class="join-form" autocomplete="off">
-          <input id="join-code" name="code" inputmode="numeric" maxlength="7"
-                 placeholder="000 000" aria-label="6자리 연결 코드" autocomplete="one-time-code">
-          <button type="submit" class="btn primary">연결</button>
+          <input id="join-link" name="link" type="url" inputmode="url" spellcheck="false"
+                 placeholder="또는 받은 링크 붙여 넣기" aria-label="Shareview 링크">
+          <button type="submit" class="btn">연결</button>
         </form>
-        <button id="btn-scan" class="btn ghost" type="button">📷 카메라로 QR 스캔</button>
         <p id="scan-note" class="note" hidden>이 기기에서는 Shareview 안에서 카메라를 쓸 수 없어요. <b>기본 카메라 앱</b>으로 QR을 찍어 주세요.</p>
       </div>
 
@@ -87,6 +88,7 @@
       <details class="card fold">
         <summary>❓ 데이터를 쓰지 않고 연결하는 방법</summary>
         <ul class="guide">
+          <li>처음 연결할 때 주고받는 <b>연결 정보</b>(몇 KB)만 인터넷 중계를 거쳐요. 암호화되어 있어 중계 서버도 내용을 볼 수 없습니다.</li>
           <li><b>같은 공유기 Wi-Fi</b>: 두 기기를 같은 Wi-Fi에 연결하세요. 영상은 공유기 안에서만 오갑니다.</li>
           <li><b>PC를 핫스팟으로</b>: PC의 모바일 핫스팟을 켜고 휴대폰을 연결하세요. 휴대폰 데이터는 쓰지 않아요.</li>
           <li><b>휴대폰을 핫스팟으로</b>: PC를 휴대폰 핫스팟에 연결해도 화면 영상은 두 기기 사이에서만 오가요.
@@ -94,6 +96,7 @@
           <li>연결되면 화면에 <span class="route-badge" data-kind="local">로컬 직접</span>
             <span class="route-badge" data-kind="p2p">인터넷 P2P</span>
             <span class="route-badge" data-kind="relay">중계 서버</span> 중 하나가 표시돼요. <b>로컬 직접</b>이면 모바일 데이터를 쓰지 않습니다.</li>
+          <li><b>인터넷이 아예 없는 곳</b>: PC에서 <b>오프라인 모드</b>(<code>node server.js</code>)를 켜면 연결 정보도 그 PC를 통해서만 오갑니다. (README 참고)</li>
         </ul>
       </details>
     </section>
@@ -104,7 +107,10 @@
         <div id="send-qr-card" class="card qr-card" hidden>
           <h2>받을 기기에서 QR을 찍으세요</h2>
           <div class="qr-wrap"><canvas id="send-qr" class="qr"></canvas></div>
-          <p class="code-line">또는 코드 <span id="send-code" class="code">------</span></p>
+          <div class="link-actions">
+            <button class="btn small js-copy-link" type="button">🔗 링크 복사</button>
+            <button class="btn small js-share-link" type="button" hidden>📨 링크 보내기</button>
+          </div>
           <p id="send-url" class="url"></p>
           <label class="lan-pick" hidden>휴대폰과 같은 네트워크 주소
             <select class="lan-select"></select>
@@ -152,10 +158,13 @@
         </div>
 
         <div id="wait-host" class="wait" hidden>
-          <h2>보낼 기기에서 이 QR을 찍거나 코드를 입력하세요</h2>
+          <h2>보낼 기기에서 이 QR을 찍으세요</h2>
           <div class="qr-wrap big"><canvas id="recv-qr" class="qr"></canvas></div>
-          <p class="code-line">코드 <span id="recv-code" class="code">------</span></p>
-          <p class="muted small">PC라면: Shareview 페이지 → <b>코드 입력</b> 또는 <b>카메라로 QR 스캔</b></p>
+          <div class="link-actions">
+            <button class="btn small js-copy-link" type="button">🔗 링크 복사</button>
+            <button class="btn small js-share-link" type="button" hidden>📨 링크 보내기</button>
+          </div>
+          <p class="muted small">PC라면: 링크를 PC로 보내 열거나, Shareview 페이지 → <b>카메라로 QR 스캔</b></p>
           <p id="recv-url" class="url"></p>
           <button class="btn ghost js-leave" type="button">취소</button>
         </div>

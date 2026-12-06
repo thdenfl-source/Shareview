@@ -104,7 +104,7 @@ input, select {
 .join-card { display: grid; gap: 10px; }
 .join-card h2 { margin: 0; }
 .join-form { display: flex; gap: 10px; }
-.join-form input { flex: 1; min-width: 0; font-size: 22px; letter-spacing: .18em; text-align: center; font-variant-numeric: tabular-nums; }
+.join-form input { flex: 1; min-width: 0; font-size: 15px; }
 
 .fold summary { cursor: pointer; font-weight: 600; list-style: none; }
 .fold summary::-webkit-details-marker { display: none; }
@@ -123,8 +123,7 @@ input, select {
 .qr { background: #fff; border-radius: 12px; max-width: 100%; height: auto; image-rendering: pixelated; }
 .qr-wrap.big .qr { width: min(72vmin, 420px) !important; height: auto !important; }
 .url { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: var(--muted); word-break: break-all; text-align: center; margin: 4px 0; }
-.code-line { text-align: center; margin: 6px 0; color: var(--muted); }
-.code { font-size: 28px; font-weight: 800; letter-spacing: .12em; color: var(--text); font-variant-numeric: tabular-nums; margin-left: 6px; }
+.link-actions { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin: 8px 0 2px; }
 
 /* ── 보내기 화면 ── */
 .send-grid { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }

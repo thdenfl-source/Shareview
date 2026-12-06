@@ -4,10 +4,11 @@
  *   send : 내 화면을 보내는 기기 (getDisplayMedia 로 화면 캡처)
  *   recv : 화면을 받아 보여주는 기기 (모니터)
  *
- * 흐름
- *   1) 한 기기가 방을 만들고(호스트) QR(+6자리 코드)을 띄운다.
- *   2) 다른 기기가 QR을 찍거나 코드를 입력해 들어온다. 역할은 호스트의 반대.
- *   3) 보내는 쪽이 WebRTC offer 를 만들고, 서버는 SDP/ICE 만 중계한다.
+ * 흐름 (서버 없이 — relay.js)
+ *   1) 한 기기가 방을 만들고(호스트) QR 을 띄운다. QR 주소의 # 뒤에 방 이름 · 암호 열쇠 · 호스트 역할이 있다.
+ *   2) 다른 기기가 QR 을 찍거나 링크를 열어 들어온다. 역할은 호스트의 반대.
+ *   3) 보내는 쪽이 WebRTC offer 를 만들고, 연결 정보(SDP/ICE)는 암호화되어 MQTT 중계로 오간다.
+ *      (server.js 로 연 페이지는 오프라인 모드 — 그 PC 의 내장 중계를 쓴다)
  *   4) 영상은 기기 ↔ 기기로 직접 흐른다. 같은 네트워크면 인터넷을 거치지 않는다.
  */
 'use strict';
@@ -28,19 +29,18 @@
 
   const S = {
     config: null,
-    session: null, // { roomId, peerId, token, role, hostRole, isHost, secret?, code?, codeExpiresAt? }
-    es: null,
+    session: null, // { room(relay.js), peerId, role, hostRole, isHost }
+    shareUrl: null, // 호스트일 때 다른 기기에 줄 링크(QR 내용)
     links: new Map(), // 상대 peerId → { pc, ... }
     labels: new Map(), // 상대 peerId → 기기 이름
     stream: null, // 내가 보내는 화면
     paused: false, // 보내던 화면이 브라우저의 '공유 중지'로 멈춘 상태
     quality: 'auto',
     lanIndex: 0,
-    inbox: Promise.resolve(), // 서버 메시지를 순서대로 처리
-    outbox: Promise.resolve(), // 시그널을 순서대로 전송
+    inbox: Promise.resolve(), // 통로 메시지를 순서대로 처리
     receivingFrom: null,
     wakeLock: null,
-    timers: { code: 0, stats: 0, hud: 0 },
+    timers: { stats: 0, hud: 0 },
     scan: null,
   };
 
@@ -56,21 +56,32 @@
     return '기기';
   }
 
-  async function api(path, body) {
-    const opt = body === undefined ? {} : {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    };
-    let res;
+  const DEFAULT_ICE = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }];
+
+  /** 설정: server.js 로 연 페이지면 오프라인 모드(그 PC 의 내장 중계), 아니면(GitHub Pages 등) 공개 중계 */
+  async function loadConfig() {
     try {
-      res = await fetch(path, opt);
-    } catch {
-      throw new Error('서버에 연결할 수 없어요. 네트워크를 확인해 주세요');
-    }
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw Object.assign(new Error(data.error || `오류가 났어요 (${res.status})`), { status: res.status });
-    return data;
+      if (/\.github\.io$/i.test(location.hostname)) throw new Error('static'); // Pages 에는 설정 파일이 없다
+      const ctl = new AbortController();
+      const t = setTimeout(() => ctl.abort(), 3000);
+      const res = await fetch(new URL('api/config', location.href), { signal: ctl.signal, cache: 'no-store' });
+      clearTimeout(t);
+      const c = res.ok ? await res.json() : null;
+      if (c && c.local) {
+        const ws = new URL('mqtt', location.href);
+        ws.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        ws.search = '';
+        ws.hash = '';
+        return { local: true, brokers: [ws.href], iceServers: c.iceServers || [], lanUrls: c.lanUrls || [], maxReceivers: c.maxReceivers || 8 };
+      }
+    } catch { /* 정적 사이트 — 설정 파일이 없다 */ }
+    return {
+      local: false,
+      brokers: window.SHAREVIEW_BROKERS || window.ShareviewRelay.PUBLIC_BROKERS, // SHAREVIEW_BROKERS: 검사용
+      iceServers: DEFAULT_ICE,
+      lanUrls: [],
+      maxReceivers: 8,
+    };
   }
 
   let toastTimer = 0;
@@ -95,8 +106,6 @@
     document.body.dataset.view = name;
     window.scrollTo(0, 0);
   }
-
-  const fmtCode = (c) => (c ? `${c.slice(0, 3)} ${c.slice(3)}` : '------');
 
   function fmtBytes(n) {
     if (!n) return '0 B';
@@ -138,16 +147,27 @@
     canvas.setAttribute('aria-label', `QR 코드: ${text}`);
   }
 
-  /** 다른 기기가 접속할 기준 주소. localhost 로 연 PC라면 LAN 주소를 써야 휴대폰이 찾아온다. */
+  /** 다른 기기가 열 기준 주소. 오프라인 모드에서 localhost 로 연 PC라면 LAN 주소를 써야 휴대폰이 찾아온다. */
   function shareBase() {
-    if (!IS_LOCALHOST) return location.origin;
-    const lans = (S.config && S.config.lanUrls) || [];
-    return lans.length ? lans[Math.min(S.lanIndex, lans.length - 1)].url : null;
+    if (S.config && S.config.local && IS_LOCALHOST) {
+      const lans = S.config.lanUrls || [];
+      return lans.length ? `${lans[Math.min(S.lanIndex, lans.length - 1)].url}/` : null;
+    }
+    return location.origin + location.pathname;
   }
 
-  function joinUrl(secret) {
+  function joinUrl(fragment) {
     const base = shareBase();
-    return base ? `${base}/#j=${secret}` : null;
+    return base ? `${base}#${fragment}` : null;
+  }
+
+  /** 이 페이지와 같은 곳(같은 중계)을 가리키는 주소인가 — 다르면 그 주소로 옮겨 간다 */
+  function isOurAddress(url) {
+    let u;
+    try { u = new URL(url); } catch { return true; } // # 뒤만 붙여 넣은 경우
+    if (u.origin === location.origin && u.pathname === location.pathname) return true;
+    const lans = (S.config && S.config.local && S.config.lanUrls) || [];
+    return lans.some((l) => l.url === u.origin);
   }
 
   function fillLanPickers() {
@@ -166,7 +186,7 @@
 
   function renderLanPanel() {
     const panel = $('#panel-phone');
-    if (!IS_LOCALHOST) return;
+    if (!IS_LOCALHOST || !S.config.local) return;
     panel.hidden = false;
     const base = shareBase();
     if (base) {
@@ -177,15 +197,16 @@
     }
   }
 
-  /** 호스트일 때 보여줄 QR·코드 갱신 */
+  /** 호스트일 때 보여줄 QR·링크 갱신 */
   function renderHostQr() {
     const s = S.session;
     if (!s || !s.isHost) return;
-    const url = joinUrl(s.secret);
+    const url = joinUrl(s.room.fragment);
+    S.shareUrl = url;
     const isSend = s.role === 'send';
     const canvas = isSend ? $('#send-qr') : $('#recv-qr');
-    $(isSend ? '#send-code' : '#recv-code').textContent = fmtCode(s.code);
     $(isSend ? '#send-url' : '#recv-url').textContent = url ? url.replace(/#.*/, '') : '';
+    for (const b of $$('.js-share-link')) b.hidden = !navigator.share;
     if (url) drawQr(canvas, url, isSend ? 260 : 380);
     if (isSend) {
       const warn = $('#send-qr-warn');
@@ -194,66 +215,52 @@
     }
   }
 
-  function scheduleCodeRefresh() {
-    clearTimeout(S.timers.code);
-    const s = S.session;
-    if (!s || !s.isHost) return;
-    const wait = Math.max(5_000, s.codeExpiresAt - Date.now() - 30_000);
-    S.timers.code = setTimeout(async () => {
-      if (S.session !== s) return;
-      try {
-        const r = await api('/api/code/refresh', { peer: s.peerId, token: s.token });
-        s.code = r.code;
-        s.codeExpiresAt = r.codeExpiresAt;
-        renderHostQr();
-      } catch { /* 세션이 끝났으면 무시 */ }
-      scheduleCodeRefresh();
-    }, wait);
-  }
-
   // ───────────────────────── 세션 / 시그널링 ─────────────────────────
 
-  async function createSession(role) {
-    const r = await api('/api/rooms', { role, label: DEVICE_LABEL });
-    S.session = { ...r, isHost: true };
-    openEvents();
-    scheduleCodeRefresh();
-    startStatsLoop();
-  }
+  const relayOpts = () => {
+    if (!S.config) throw new Error('아직 준비 중이에요. 잠시 후 다시 눌러 주세요');
+    return { label: DEVICE_LABEL, brokers: S.config.brokers, plain: S.config.local };
+  };
 
-  async function joinSession(cred) {
-    const r = await api('/api/join', { ...cred, label: DEVICE_LABEL });
-    S.session = { ...r, isHost: false };
-    for (const p of r.peers) S.labels.set(p.peerId, p.label);
-    openEvents();
-    startStatsLoop();
-    return r;
-  }
-
-  function openEvents() {
-    const s = S.session;
-    const es = new EventSource(`/api/events?peer=${encodeURIComponent(s.peerId)}&token=${encodeURIComponent(s.token)}`);
-    S.es = es;
-    es.onopen = () => setNet('ok', '연결됨');
-    es.onmessage = (e) => {
-      let msg;
-      try { msg = JSON.parse(e.data); } catch { return; }
+  function attachRoom(room) {
+    room.onstate = () => renderRelayState();
+    room.listen((msg) => {
       S.inbox = S.inbox.then(() => onServerMessage(msg)).catch((err) => console.error(err));
-    };
-    es.onerror = () => {
-      if (S.es !== es) return;
-      if (es.readyState === EventSource.CLOSED) endSession('서버와의 연결이 끊겼어요', 'error', false);
-      else setNet('warn', '다시 연결 중…');
-    };
+    });
+    renderRelayState();
+  }
+
+  function renderRelayState() {
+    const s = S.session;
+    if (!s) return;
+    const st = s.room.status();
+    if (S.config.local) setNet(st.relays ? 'ok' : 'warn', st.relays ? '오프라인 모드 · 연결됨' : '이 PC와 다시 연결 중…');
+    else setNet(st.relays ? 'ok' : 'warn', st.relays ? `중계 연결됨 ${st.relays}/${st.total}` : '중계 연결 중…');
+  }
+
+  async function createSession(role) {
+    const room = await window.ShareviewRelay.create({
+      role,
+      ...relayOpts(),
+      maxGuests: role === 'send' ? S.config.maxReceivers : 1,
+    });
+    S.session = { room, peerId: room.id, role, hostRole: role, isHost: true };
+    attachRoom(room);
+    startStatsLoop();
+  }
+
+  async function joinSession(info) {
+    const room = await window.ShareviewRelay.join(info, relayOpts());
+    S.session = { room, peerId: room.id, role: room.role, hostRole: room.hostRole, isHost: false };
+    S.labels.set(room.hostId, room.hostLabel || '기기');
+    attachRoom(room);
+    startStatsLoop();
+    return { peers: [{ peerId: room.hostId, role: room.hostRole, isHost: true, label: room.hostLabel || '기기' }] };
   }
 
   function signal(to, data) {
     const s = S.session;
-    if (!s) return Promise.resolve();
-    S.outbox = S.outbox
-      .then(() => api('/api/signal', { peer: s.peerId, token: s.token, to, data }))
-      .catch((err) => console.warn('signal', err));
-    return S.outbox;
+    return s ? s.room.signal(to, data) : Promise.resolve();
   }
 
   async function onServerMessage(msg) {
@@ -274,19 +281,19 @@
         await onSignal(msg.from, msg.data || {});
         break;
       case 'room-closed':
-        endSession(msg.reason === 'expired' ? '연결 시간이 만료되었어요' : '상대 기기가 연결을 끝냈어요', 'info', false);
+        endSession('상대 기기가 연결을 끝냈어요');
         break;
       default:
         break;
     }
   }
 
-  function endSession(message, kind, notifyServer = true) {
+  function endSession(message, kind) {
     const s = S.session;
     if (!s) return;
     S.session = null;
-    if (S.es) { S.es.close(); S.es = null; }
-    if (notifyServer) api('/api/leave', { peer: s.peerId, token: s.token }).catch(() => {});
+    S.shareUrl = null;
+    s.room.leave();
     for (const link of S.links.values()) closeLink(link);
     S.links.clear();
     S.labels.clear();
@@ -300,7 +307,7 @@
     remote.muted = true;
     releaseWakeLock();
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-    setNet('ok', '준비됨');
+    setNet('ok', readyText());
     renderViewers();
     showView('home');
     if (message) toast(message, kind);
@@ -581,9 +588,39 @@
     }
   }
 
+  /** 연결이 오래 끊긴(또는 끝내 이어지지 않은) 상대는 떠난 것으로 본다 — 창을 닫으며 '떠남' 글을 못 보낸 경우 */
+  function checkLinkHealth() {
+    const now = Date.now();
+    for (const link of [...S.links.values()]) {
+      if (linkState(link) === 'connected') {
+        link.badSince = 0;
+        link.everConnected = true;
+        continue;
+      }
+      if (!link.badSince) link.badSince = now;
+      if (now - link.badSince > (link.everConnected ? 20_000 : 40_000)) peerGone(link);
+    }
+  }
+
+  function peerGone(link) {
+    const s = S.session;
+    if (!s) return;
+    const label = S.labels.get(link.id) || '상대 기기';
+    if (!s.isHost) {
+      endSession(link.everConnected ? '상대 기기와 연결이 끊겼어요'
+        : '직접 연결을 만들지 못했어요. 두 기기를 같은 Wi-Fi에 연결해 보세요', 'error');
+      return;
+    }
+    s.room.guests.delete(link.id); // 다시 들어올 수 있게
+    if (!link.everConnected) toast(`'${label}' 기기와 직접 연결을 만들지 못했어요. 같은 Wi-Fi에서 다시 해 보세요`, 'error');
+    onServerMessage({ type: 'peer-left', peerId: link.id });
+  }
+
   function startStatsLoop() {
     clearInterval(S.timers.stats);
     S.timers.stats = setInterval(async () => {
+      if (!S.session) return;
+      checkLinkHealth();
       if (!S.session) return;
       for (const link of S.links.values()) {
         try { await pollStats(link); } catch { /* 연결 종료 중 */ }
@@ -722,16 +759,20 @@
     renderViewers();
   }
 
-  async function joinAsSender(cred, stream) {
+  async function joinAsSender(info, stream) {
     setStream(stream);
+    $('#pick-title').textContent = '모니터에 연결하는 중…';
+    $('#btn-pick').disabled = true;
     let r;
     try {
-      r = await joinSession(cred);
+      r = await joinSession(info);
     } catch (e) {
       stopStream();
       toast(e.message, 'error');
       showView('home');
       return;
+    } finally {
+      $('#btn-pick').disabled = false;
     }
     $('#send-qr-card').hidden = true;
     const host = r.peers.find((p) => p.role === 'recv');
@@ -770,15 +811,17 @@
     requestWakeLock();
   }
 
-  async function joinAsReceiver(cred, hostLabel) {
-    showGuestWaiting(hostLabel ? `${hostLabel}에 연결하는 중…` : '연결하는 중…');
+  async function joinAsReceiver(info) {
+    showGuestWaiting('연결하는 중…');
+    let r;
     try {
-      await joinSession(cred);
+      r = await joinSession(info);
     } catch (e) {
       toast(e.message, 'error');
       showView('home');
       return;
     }
+    showGuestWaiting(`${r.peers[0].label}에서 화면을 받는 중…`);
     requestWakeLock();
   }
 
@@ -852,54 +895,40 @@
     S.wakeLock = null;
   }
 
-  // ───────────────────────── 참여(QR/코드) ─────────────────────────
+  // ───────────────────────── 참여(QR/링크) ─────────────────────────
 
-  async function startJoin(cred, scannedUrl) {
-    let info;
-    try {
-      info = await api('/api/lookup', cred);
-    } catch (e) {
-      // 다른 서버에서 만든 QR이면 그 주소로 이동
-      if (scannedUrl) {
-        try {
-          const u = new URL(scannedUrl);
-          if (u.origin !== location.origin && /^https?:$/.test(u.protocol)) {
-            location.href = scannedUrl;
-            return;
-          }
-        } catch { /* URL 아님 */ }
-      }
-      toast(e.message, 'error');
-      showView('home');
-      return;
+  /** QR·링크 글로 들어간다. 다른 곳(다른 서버)의 링크면 그 주소로 옮겨 간다 */
+  function joinFromText(text) {
+    const info = window.ShareviewRelay.parseLink(text);
+    if (!info) return false;
+    if (/^https?:\/\//i.test(String(text).trim()) && !isOurAddress(String(text).trim())) {
+      location.href = String(text).trim();
+      return true;
     }
-    if (info.full) {
-      toast(info.hostRole === 'recv' ? '이 모니터는 이미 다른 화면을 받고 있어요' : '볼 수 있는 기기 수가 가득 찼어요', 'error');
-      return;
-    }
-    if (info.guestRole === 'recv') {
-      await joinAsReceiver(cred, info.hostLabel);
+    if (S.session) endSession();
+    startJoin(info);
+    return true;
+  }
+
+  async function startJoin(info) {
+    if (info.hostRole === 'send') {
+      await joinAsReceiver(info);
       return;
     }
     // 상대가 모니터 → 내가 화면을 보내야 함
     if (!CAN_SHARE) {
       toast(IS_MOBILE
         ? '휴대폰 브라우저는 화면 보내기를 지원하지 않아요. PC에서 연결하거나 앱 버전을 이용해 주세요'
-        : '이 주소에서는 화면 캡처가 막혀 있어요. 서버 PC의 localhost 주소나 https 주소로 열어 주세요', 'error');
+        : '이 주소에서는 화면 캡처가 막혀 있어요. localhost 나 https 주소로 열어 주세요', 'error');
       showView('home');
       return;
     }
-    $('#pick-title').textContent = info.hostLabel ? `'${info.hostLabel}' 모니터가 기다리고 있어요` : '모니터가 기다리고 있어요';
+    $('#pick-title').textContent = '모니터가 기다리고 있어요';
     showView('pick');
     $('#btn-pick').onclick = async () => {
       const stream = await pickScreen(); // 버튼 클릭(사용자 동작) 안에서 바로 호출해야 함
-      if (stream) await joinAsSender(cred, stream);
+      if (stream) await joinAsSender(info, stream);
     };
-  }
-
-  function parseJoinSecret(text) {
-    const m = String(text).match(/[#&?]j=([A-Za-z0-9_-]{16,})/);
-    return m ? m[1] : null;
   }
 
   // ───────────────────────── QR 스캔 ─────────────────────────
@@ -985,10 +1014,9 @@
 
   /** @returns {boolean} 처리했으면 true (스캔 종료) */
   function onScanned(text, scan) {
-    const secret = parseJoinSecret(text);
-    if (secret) {
+    if (window.ShareviewRelay.parseLink(text)) {
       stopScan();
-      startJoin({ secret }, text);
+      joinFromText(text);
       return true;
     }
     if (scan.lastOther !== text) {
@@ -1012,17 +1040,14 @@
     $('#btn-share').addEventListener('click', startShareHost);
     $('#btn-monitor').addEventListener('click', startMonitorHost);
 
-    $('#join-code').addEventListener('input', (e) => {
-      const d = e.target.value.replace(/\D/g, '').slice(0, 6);
-      e.target.value = d.length > 3 ? `${d.slice(0, 3)} ${d.slice(3)}` : d;
-    });
     $('#join-form').addEventListener('submit', (e) => {
       e.preventDefault();
-      const code = $('#join-code').value.replace(/\D/g, '');
-      if (code.length !== 6) return toast('6자리 코드를 입력해 주세요');
-      $('#join-code').value = '';
-      startJoin({ code });
+      const text = $('#join-link').value;
+      if (!joinFromText(text)) return toast('Shareview 링크가 아니에요. 상대 기기의 "링크 복사"로 받은 주소를 붙여 넣어 주세요');
+      $('#join-link').value = '';
     });
+    for (const b of $$('.js-copy-link')) b.addEventListener('click', copyLink);
+    for (const b of $$('.js-share-link')) b.addEventListener('click', shareLink);
 
     $('#btn-scan').addEventListener('click', startScan);
     $('#btn-scan-cancel').addEventListener('click', () => { stopScan(); showView('home'); });
@@ -1089,8 +1114,7 @@
       if (document.visibilityState === 'visible' && S.session && S.session.role === 'recv') requestWakeLock();
     });
     window.addEventListener('pagehide', () => {
-      const s = S.session;
-      if (s) navigator.sendBeacon('/api/leave', new Blob([JSON.stringify({ peer: s.peerId, token: s.token })], { type: 'text/plain' }));
+      if (S.session) S.session.room.byeNow(); // 창을 닫으면 상대에게 바로 알린다
     });
     window.addEventListener('pageshow', (e) => {
       if (e.persisted && S.session) endSession('연결이 종료되었어요');
@@ -1099,12 +1123,33 @@
   }
 
   function handleHash() {
-    const secret = parseJoinSecret(location.hash);
-    if (!secret) return;
-    history.replaceState(null, '', location.pathname + location.search);
+    const info = window.ShareviewRelay.parseLink(location.hash);
+    if (!info) return;
+    history.replaceState(null, '', location.pathname + location.search); // 새로 고침해도 다시 들어가지 않게
     if (S.session) endSession();
-    startJoin({ secret });
+    startJoin(info);
   }
+
+  async function copyLink() {
+    const url = S.shareUrl;
+    if (!url) return;
+    try {
+      await navigator.clipboard.writeText(url);
+      toast('링크를 복사했어요. 메신저로 보내 상대 기기에서 열어도 됩니다');
+    } catch {
+      window.prompt('아래 링크를 길게 눌러 복사하세요', url);
+    }
+  }
+
+  async function shareLink() {
+    const url = S.shareUrl;
+    if (!url || !navigator.share) return;
+    try {
+      await navigator.share({ title: 'Shareview 화면 공유', text: 'Shareview로 화면을 연결해요', url });
+    } catch { /* 취소 */ }
+  }
+
+  const readyText = () => (S.config && S.config.local ? '오프라인 모드' : '준비됨');
 
   // ───────────────────────── 시작 ─────────────────────────
 
@@ -1117,19 +1162,20 @@
       note.hidden = false;
       note.textContent = IS_MOBILE
         ? '휴대폰 브라우저는 자기 화면을 캡처할 수 없어 "내 화면 보내기"는 앱 버전에서 지원할 예정이에요. 지금은 이 기기를 모니터로 쓰거나, PC 화면을 받아 볼 수 있어요.'
-        : '이 주소(http)에서는 브라우저가 화면 캡처를 막아요. 서버를 켠 PC에서는 http://localhost 주소로 열거나, https 로 접속해 주세요.';
+        : '이 주소(http)에서는 브라우저가 화면 캡처를 막아요. https 사이트 주소로 열거나, 오프라인 모드라면 서버를 켠 PC에서 http://localhost 로 열어 주세요.';
     }
     $('#btn-scan').hidden = !CAN_SCAN;
     $('#scan-note').hidden = CAN_SCAN;
 
-    setNet('idle', '서버 확인 중…');
-    try {
-      S.config = await api('/api/config');
-      setNet('ok', '준비됨');
-    } catch (e) {
-      setNet('error', '서버 연결 안 됨');
-      toast(e.message, 'error');
-      return;
+    setNet('idle', '준비 중…');
+    S.config = await loadConfig();
+    setNet('ok', readyText());
+    if (!S.config.local && !(window.crypto && crypto.subtle)) {
+      // 공개 중계는 암호화가 필수 — http 주소에서는 crypto.subtle 이 없다
+      $('#btn-share').disabled = true;
+      $('#btn-monitor').disabled = true;
+      setNet('error', 'https 필요');
+      toast('이 주소에서는 안전한 연결을 만들 수 없어요. https 사이트 주소로 열어 주세요', 'error');
     }
     fillLanPickers();
     renderLanPanel();

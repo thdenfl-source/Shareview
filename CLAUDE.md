@@ -1,6 +1,7 @@
 # Shareview — Claude 작업 규칙
 
 QR로 기기끼리 화면을 공유하고 휴대폰·태블릿을 보조 모니터로 쓰는 앱입니다. 지금은 웹 프로토타입(WebRTC)이고, 다음 단계는 Android/iOS 앱입니다.
+**서버 없이** GitHub Pages(`https://thdenfl-source.github.io/Shareview/` → `public/`)에서 동작합니다. 연결 정보는 암호화되어 공개 MQTT 중계로 오가고, `server.js`는 인터넷이 없는 곳에서 쓰는 '오프라인 모드'입니다.
 전체 설명은 `README.md`를 보세요.
 
 ## 작업 흐름 (반드시 지킬 것)
@@ -8,10 +9,11 @@ QR로 기기끼리 화면을 공유하고 휴대폰·태블릿을 보조 모니�
 저장소 주인이 **PR 생성부터 머지까지** 맡겼습니다. 코드를 수정할 때마다 아래 순서를 따르세요.
 
 1. **`main`에 직접 커밋·푸시하지 않습니다.** 최신 `main`에서 `claude/<주제>` 브랜치를 만들어 작업합니다.
-2. **로컬 테스트:** 두 모드 모두 통과해야 합니다.
+2. **로컬 테스트:** 세 모드 모두 통과해야 합니다.
    ```bash
-   node tests/e2e.js
-   node tests/e2e.js --local
+   node tests/e2e.js --static   # 정적 사이트(GitHub Pages) 모드
+   node tests/e2e.js            # 오프라인 모드(server.js)
+   node tests/e2e.js --local    # 오프라인 + 완전 로컬 모드
    ```
    화면이 바뀌는 수정이면 `--shots <폴더>`로 스크린샷을 찍어 눈으로 확인합니다. `docs/screenshots`를 갱신할 때는 `node tests/e2e.js --shots docs/screenshots`를 씁니다.
 3. **커밋 메시지는 한국어로** 씁니다. 한 커밋에는 하나의 주제만 담습니다.
@@ -42,13 +44,20 @@ QR로 기기끼리 화면을 공유하고 휴대폰·태블릿을 보조 모니�
 ## 환경 메모
 
 - 원격 브랜치 삭제(`git push --delete`, REST)는 세션 프록시에서 막혀 있습니다. 머지한 브랜치는 남겨 두고, 저장소 설정 "Automatically delete head branches"를 권하세요.
-- GitHub Pages가 켜져 있을 수 있습니다. 하지만 이 앱은 `server.js`가 있어야 동작하므로 Pages에서는 "서버 연결 안 됨"이 뜹니다.
+- GitHub Pages는 *Deploy from a branch · `main` · `/ (root)`* 로 배포합니다. 루트 `index.html`이 `public/`으로 보내고, `.nojekyll`을 둡니다. Pages 설정을 바꾸는 일은 저장소 주인에게 먼저 묻습니다.
+- 이 세션 컨테이너에서는 Pages 주소와 공개 MQTT 중계(HiveMQ·EMQX·Mosquitto)에 접속할 수 없습니다. 그래서 `--static` 검사는 `server.js`의 `/mqtt`를 공개 중계 대신 씁니다(`window.SHAREVIEW_BROKERS`). 실제 중계·Pages에서 확인하지 못한 점은 사용자에게 그대로 알립니다.
+- 컨테이너의 `https_proxy`가 브라우저의 `ws://` 연결을 403으로 막습니다. 검사는 브라우저에 프록시 환경 변수를 넘기지 않습니다(`tests/e2e.js`의 `chromium.launch({ env })`).
 - Playwright는 세션에 미리 설치되어 있으면 그대로 씁니다(`require('playwright')`). CI에서는 `npm install --no-save playwright`로 설치합니다.
 
 ## 코드 원칙
 
-- `server.js`는 **외부 의존성 없이** 유지합니다. Node.js 18 이상만 있으면 `node server.js`로 실행되어야 합니다.
-- `public/`는 빌드 도구 없는 바닐라 JS입니다. 서버의 CSP가 `'self'`만 허용하므로 **인라인 `<script>`·`<style>`·`style=""` 속성은 쓰지 않습니다.** JS에서 `element.style`을 바꾸는 것은 괜찮습니다.
+- `server.js`는 **외부 의존성 없이** 유지합니다. Node.js 18 이상만 있으면 `node server.js`로 실행되어야 합니다. `/mqtt`(WebSocket 위 MQTT 3.1.1, QoS 0)도 직접 구현한 것입니다.
+- 연결 정보(시그널링)는 `public/relay.js`만 다룹니다.
+  - 공개 중계로 보내는 글은 **반드시 AES-GCM으로 암호화**합니다(열쇠는 QR 링크의 `#` 뒤에만 있습니다).
+  - 평문(`plain`)은 오프라인 모드, 즉 `/api/config`가 `local: true`일 때만 씁니다.
+  - 열쇠는 어떤 서버로도 보내거나 로그에 남기지 않습니다. (방 이름은 중계 토픽 `shareview/v1/<방>`으로 쓰입니다.)
+- `public/`는 빌드 도구 없는 바닐라 JS입니다. 서버의 CSP가 `'self'`(+ 같은 주소의 `ws://`)만 허용하므로 **인라인 `<script>`·`<style>`·`style=""` 속성은 쓰지 않습니다.** JS에서 `element.style`을 바꾸는 것은 괜찮습니다.
+- 주소는 상대 경로로 씁니다(`api/config`, `vendor/…`). Pages에서는 앱이 `/Shareview/public/` 아래에 있습니다.
 - `public/vendor/`의 서드파티 파일(qrcode-generator MIT, jsQR Apache-2.0)은 수정하지 않습니다.
 - 사용자에게 보이는 문구는 **한국어**로 씁니다. 기기 이름 뒤에 조사가 바로 붙지 않게 씁니다.
   - 예: `'Android 폰' 모니터가` (O), `Android 폰가` (X)
