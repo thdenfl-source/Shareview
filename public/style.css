@@ -177,6 +177,15 @@ body[data-view="recv"] main { max-width: none; padding: 0; }
 .hud-info dt { color: var(--muted); }
 .hud-info dd { margin: 0; font-variant-numeric: tabular-nums; }
 
+/* 보내는 쪽이 공유를 멈췄을 때 */
+.paused {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  display: grid; gap: 4px; text-align: center; width: min(86vw, 420px);
+  padding: 16px 20px; border-radius: 14px; background: rgba(11, 29, 51, .9); border: 1px solid var(--line);
+}
+.paused span { color: var(--muted); font-size: 14px; }
+.stage:has(#paused:not([hidden])) video { filter: brightness(.35); }
+
 /* ── 스캔 ── */
 .scan-box { position: relative; max-width: 520px; margin: 16px auto; border-radius: var(--radius); overflow: hidden; background: #000; aspect-ratio: 4 / 3; }
 .scan-box video { width: 100%; height: 100%; object-fit: cover; }

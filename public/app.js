@@ -33,6 +33,7 @@
     links: new Map(), // 상대 peerId → { pc, ... }
     labels: new Map(), // 상대 peerId → 기기 이름
     stream: null, // 내가 보내는 화면
+    paused: false, // 보내던 화면이 브라우저의 '공유 중지'로 멈춘 상태
     quality: 'auto',
     lanIndex: 0,
     inbox: Promise.resolve(), // 서버 메시지를 순서대로 처리
@@ -293,6 +294,7 @@
     stopScan();
     Object.values(S.timers).forEach((t) => { clearTimeout(t); clearInterval(t); });
     S.receivingFrom = null;
+    setPausedNotice(false);
     const remote = $('#remote');
     remote.srcObject = null;
     remote.muted = true;
@@ -345,6 +347,7 @@
       S.receivingFrom = null;
       $('#remote').srcObject = null;
       $('#hud').hidden = true;
+      setPausedNotice(false);
       if (s.isHost) {
         showHostWaiting();
         toast('보내던 기기의 연결이 끊겼어요. 다시 연결을 기다립니다');
@@ -367,6 +370,7 @@
     for (const track of S.stream.getTracks()) link.pc.addTrack(track, S.stream);
     renderViewers();
     await sendOffer(link);
+    if (S.paused) signal(remoteId, { type: 'paused' });
   }
 
   async function flushCandidates(link) {
@@ -401,7 +405,19 @@
       } else {
         link.pending.push(data.candidate);
       }
+    } else if ((data.type === 'paused' || data.type === 'resumed') && s.role === 'recv') {
+      setPausedNotice(data.type === 'paused');
     }
+  }
+
+  /** 받는 쪽: 보내는 기기가 공유를 멈췄다는 안내 */
+  function setPausedNotice(on) {
+    $('#paused').hidden = !on;
+  }
+
+  /** 보내는 쪽: 모든 받는 기기에 멈춤/재개 알리기 */
+  function broadcastShareState() {
+    for (const link of S.links.values()) signal(link.id, { type: S.paused ? 'paused' : 'resumed' });
   }
 
   function onLinkState(link) {
@@ -604,12 +620,20 @@
     $('#preview').srcObject = stream;
     $('#send-ended').hidden = true;
     const vt = stream.getVideoTracks()[0];
-    if (vt) vt.addEventListener('ended', () => { if (S.stream === stream) $('#send-ended').hidden = false; });
+    if (vt) {
+      vt.addEventListener('ended', () => {
+        if (S.stream !== stream) return;
+        $('#send-ended').hidden = false;
+        S.paused = true;
+        broadcastShareState();
+      });
+    }
   }
 
   function stopStream() {
     if (S.stream) for (const t of S.stream.getTracks()) t.stop();
     S.stream = null;
+    S.paused = false;
     $('#preview').srcObject = null;
   }
 
@@ -617,6 +641,7 @@
   async function changeScreen() {
     const stream = await pickScreen();
     if (!stream) return;
+    const wasPaused = S.paused;
     const old = S.stream;
     const vt = stream.getVideoTracks()[0];
     const at = stream.getAudioTracks()[0] || null;
@@ -630,7 +655,8 @@
     S.stream = null; // stopStream 이 새 화면을 끄지 않도록 먼저 비운다
     if (old) for (const t of old.getTracks()) t.stop();
     setStream(stream);
-    toast('보내는 화면을 바꿨어요');
+    if (wasPaused) broadcastShareState(); // setStream 에서 paused 가 풀렸으므로 '재개'를 보냄
+    toast(wasPaused ? '화면 공유를 다시 시작했어요' : '보내는 화면을 바꿨어요');
   }
 
   function renderViewers() {
